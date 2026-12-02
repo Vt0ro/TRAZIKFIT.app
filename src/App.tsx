@@ -248,6 +248,7 @@ function buildFirestoreMetaMap(metaObj: {
   bwh: AppState['bwh'];
   annex: AppState['annex'];
   axs: number;
+  manualOwners?: Record<string, string>;
 }): Record<string, unknown> {
   return stripUndefined({
     users: metaObj.users,
@@ -257,6 +258,9 @@ function buildFirestoreMetaMap(metaObj: {
     bwh: metaObj.bwh,
     annex: metaObj.annex,
     axs: metaObj.axs,
+    ...(metaObj.manualOwners && Object.keys(metaObj.manualOwners).length > 0
+      ? { manualOwners: metaObj.manualOwners }
+      : {}),
   });
 }
 
@@ -362,18 +366,24 @@ function parseFirestoreSession(
     }
     if (!parsed || typeof parsed !== 'object') return null;
     const clean = sanRemote(parsed) as TrainingSession;
-    const tmExtra = clean.tm as (TrainingSession['tm'] & { fin?: number; by?: 'coach' | 'atleta' }) | undefined;
+    const tmExtra = clean.tm as
+      | (TrainingSession['tm'] & { fin?: number; by?: 'coach' | 'atleta'; own?: string })
+      | undefined;
     const restoredFinishedAt =
       clean.finishedAt ?? (typeof tmExtra?.fin === 'number' ? tmExtra.fin : undefined);
     const restoredUpdatedBy =
       clean.updatedBy ??
       (tmExtra?.by === 'coach' || tmExtra?.by === 'atleta' ? tmExtra.by : undefined);
+    const restoredOwnerUid =
+      clean.ownerUid ??
+      (typeof tmExtra?.own === 'string' && tmExtra.own.trim() ? tmExtra.own.trim() : undefined);
     return {
       ...clean,
       id: sanitizeSessionId(clean.id || id),
       ...(forcedUser ? { user: forcedUser } : {}),
       ...(restoredFinishedAt ? { finishedAt: restoredFinishedAt } : {}),
       ...(restoredUpdatedBy ? { updatedBy: restoredUpdatedBy } : {}),
+      ...(restoredOwnerUid ? { ownerUid: restoredOwnerUid } : {}),
     };
   } catch {
     return null;
@@ -398,7 +408,7 @@ function buildFirestoreSessionPayload(s: TrainingSession, fixedTs?: number) {
     .filter((ex) => ex && typeof ex === 'object')
     .slice(0, 80);
 
-  const hasTimerOrMeta = Boolean(s.tm || s.finishedAt || s.updatedBy);
+  const hasTimerOrMeta = Boolean(s.tm || s.finishedAt || s.updatedBy || s.ownerUid);
   const safeTm = hasTimerOrMeta
     ? stripUndefined({
         st: Number(s.tm?.st || 0),
@@ -406,6 +416,7 @@ function buildFirestoreSessionPayload(s: TrainingSession, fixedTs?: number) {
         ...(s.tm?.auto ? { auto: Number(s.tm.auto) } : {}),
         ...(s.finishedAt ? { fin: Number(s.finishedAt) } : {}),
         ...(s.updatedBy ? { by: s.updatedBy } : {}),
+        ...(s.ownerUid ? { own: String(s.ownerUid).slice(0, 128) } : {}),
       })
     : undefined;
 
@@ -521,6 +532,8 @@ function MainApp() {
   const autoAcceptBusyRef = useRef(false);
   const prevAuthUidRef = useRef<string | null>(null);
   const authEpochRef = useRef(0);
+  const trainerUidCacheRef = useRef<Record<string, boolean>>({});
+  const studentsSeqRef = useRef(0);
 
   const markRemoteState = useCallback((stateObj: AppState): AppState => {
     remoteStatesRef.current.add(stateObj);
@@ -539,10 +552,14 @@ function MainApp() {
     [S.sessions, S.plans, S.user, S.sport]
   );
 
-  // Persist localStorage whenever S changes
+  // Persist localStorage scoped strictly by active UID whenever S changes
   useEffect(() => {
     try {
-      localStorage.setItem('plan_v1', JSON.stringify(S));
+      const uidKey = me?.uid ? `plan_v1_${me.uid}` : 'plan_v1';
+      localStorage.setItem(uidKey, JSON.stringify(S));
+      if (me?.uid) {
+        localStorage.removeItem('plan_v1');
+      }
       setStorageWarn('');
     } catch {
       setStorageWarn('Memoria del navegador llena: elimina anexos de imagen o exporta una copia.');
@@ -553,7 +570,7 @@ function MainApp() {
     if (metaTheme) {
       metaTheme.setAttribute('content', isLight ? '#F6F2FC' : '#0A051A');
     }
-  }, [S]);
+  }, [S, me?.uid]);
 
   // Persist rest timer
   useEffect(() => {
@@ -756,25 +773,38 @@ function MainApp() {
     try {
       // 1. Sync own user meta if changed (stored strictly as Firestore map to satisfy firestore.rules)
       const cleanAnnex = getSyncableAnnexes(cur.annex);
+      const ownedManualUsers = isTrainer
+        ? cur.users.filter(
+            (u) =>
+              !cur.linked?.[u] &&
+              (!cur.manualOwners?.[u] || cur.manualOwners[u] === user.uid)
+          )
+        : [effectiveAth];
+      const ownedManualSet = new Set(ownedManualUsers);
+      const nextManualOwners: Record<string, string> = {};
+      if (isTrainer) {
+        ownedManualUsers.forEach((u) => {
+          nextManualOwners[u] = user.uid;
+        });
+      }
+
       const ownPlans: Record<string, MonthPlan[]> = {};
       if (isTrainer) {
         for (const [k, v] of Object.entries(cur.plans || {})) {
-          if (!cur.linked?.[k]) ownPlans[k] = v;
+          if (!cur.linked?.[k] && ownedManualSet.has(k)) ownPlans[k] = v;
         }
       } else {
         ownPlans[effectiveAth] = cur.plans?.[effectiveAth] || [];
       }
-      const ownUsers = isTrainer
-        ? cur.users.filter((u) => !cur.linked?.[u])
-        : [effectiveAth];
+      const ownUsers = ownedManualUsers;
       const ownPrs = isTrainer
-        ? cur.prs || []
+        ? (cur.prs || []).filter((p) => cur.linked?.[p.user] || ownedManualSet.has(p.user))
         : (cur.prs || []).filter((p) => p.user === effectiveAth);
       const ownPrx = isTrainer
-        ? cur.prx || []
+        ? (cur.prx || []).filter((p) => cur.linked?.[p.user] || ownedManualSet.has(p.user))
         : (cur.prx || []).filter((p) => p.user === effectiveAth);
       const ownBwh = isTrainer
-        ? cur.bwh || []
+        ? (cur.bwh || []).filter((b) => cur.linked?.[b.user] || ownedManualSet.has(b.user))
         : (cur.bwh || []).filter((b) => b.user === effectiveAth);
 
       const metaObj = stripUndefined({
@@ -785,6 +815,7 @@ function MainApp() {
         bwh: ownBwh,
         annex: cleanAnnex,
         axs: cur.axs ?? 1,
+        ...(isTrainer ? { manualOwners: nextManualOwners } : {}),
       });
       const metaSerialized = JSON.stringify(metaObj);
       if (metaSerialized !== lastPushedMetaRef.current) {
@@ -832,10 +863,19 @@ function MainApp() {
       for (const s of cur.sessions) {
         if (!s.id) continue;
         if (!isTrainer && s.user !== effectiveAth) continue;
-        const targetUid = isTrainer ? cur.linked?.[s.user] || user.uid : user.uid;
+        const linkedUid = cur.linked?.[s.user];
+        if (isTrainer && !linkedUid) {
+          if (s.ownerUid && s.ownerUid !== user.uid) continue;
+          if (cur.manualOwners?.[s.user] && cur.manualOwners[s.user] !== user.uid) continue;
+        }
+        const targetUid = isTrainer ? linkedUid || user.uid : user.uid;
         if (targetUid !== user.uid && !isTrainer) continue;
         const safeSid = sanitizeSessionId(s.id);
-        const sessionForTarget = isTrainer ? s : { ...s, user: effectiveAth };
+        const sessionForTarget: TrainingSession = isTrainer
+          ? !linkedUid
+            ? { ...s, ownerUid: user.uid }
+            : s
+          : { ...s, user: effectiveAth };
         const payload = buildFirestoreSessionPayload(sessionForTarget);
         const key = `${targetUid}/${safeSid}`;
         const sig = buildFirestoreSessionSignature(sessionForTarget);
@@ -938,6 +978,8 @@ function MainApp() {
       myDocRef.current = {};
       notifWmRef.current = {};
       completedCircuitSessionRef.current = null;
+      trainerUidCacheRef.current = {};
+      studentsSeqRef.current += 1;
 
       setActiveSessionId(null);
       setLastActiveSessionId(null);
@@ -959,6 +1001,7 @@ function MainApp() {
         localStorage.removeItem(ROLE_CACHE_KEY);
         if (prevUid) {
           localStorage.removeItem(`${ROLE_CACHE_KEY}_${prevUid}`);
+          localStorage.removeItem(`plan_v1_${prevUid}`);
         }
         if (clearStorage) {
           localStorage.removeItem('plan_v1');
@@ -1015,7 +1058,7 @@ function MainApp() {
       prevAuthUidRef.current = user.uid;
 
       if (isDifferentAccount) {
-        clearAccountState(false, prevUid);
+        clearAccountState(true, prevUid);
         setMyDoc({});
         setInvIn([]);
         setInvOut([]);
@@ -1061,37 +1104,6 @@ function MainApp() {
         }
       }
       if (authEpochRef.current !== myEpoch) return;
-
-      // Attach incoming invites listener IMMEDIATELY & unconditionally so invites appear automatically
-      if (user.emailVerified && emailLower) {
-        const unsubInvIn = onSnapshot(
-          query(collection(db, 'invites'), where('to', '==', emailLower)),
-          (snap) => {
-            if (authEpochRef.current !== myEpoch) return;
-            const list: InviteItem[] = [];
-            snap.forEach((d) => {
-              const o = d.data();
-              list.push({
-                id: d.id,
-                to: String(o.to || ''),
-                coachUid: String(o.coachUid || ''),
-                coachName: String(o.coachName || 'Entrenador'),
-                ts: Number(o.ts || 0),
-              });
-            });
-            setInvIn(list);
-            setInvLoaded(true);
-          },
-          (err) => {
-            if (authEpochRef.current !== myEpoch) return;
-            setCloudMsg((prev) => prev || friendlyFirestoreError(err));
-            setInvLoaded(true);
-          }
-        );
-        cloudUnsubsRef.current.push(unsubInvIn);
-      } else {
-        setInvLoaded(true);
-      }
 
       try {
         // 1. Owner bootstrap (singleton + role doc only if not yet present in trazikfit-5fafa)
@@ -1225,6 +1237,38 @@ function MainApp() {
 
         const isCoachAccount = resolvedRole.role === 'trainer';
 
+        // Attach incoming invites listener ONLY for non-trainer accounts
+        if (!isCoachAccount && user.emailVerified && emailLower) {
+          const unsubInvIn = onSnapshot(
+            query(collection(db, 'invites'), where('to', '==', emailLower)),
+            (snap) => {
+              if (authEpochRef.current !== myEpoch) return;
+              const list: InviteItem[] = [];
+              snap.forEach((d) => {
+                const o = d.data();
+                list.push({
+                  id: d.id,
+                  to: String(o.to || ''),
+                  coachUid: String(o.coachUid || ''),
+                  coachName: String(o.coachName || 'Entrenador'),
+                  ts: Number(o.ts || 0),
+                });
+              });
+              setInvIn(list);
+              setInvLoaded(true);
+            },
+            (err) => {
+              if (authEpochRef.current !== myEpoch) return;
+              setCloudMsg((prev) => prev || friendlyFirestoreError(err));
+              setInvLoaded(true);
+            }
+          );
+          cloudUnsubsRef.current.push(unsubInvIn);
+        } else {
+          setInvIn([]);
+          setInvLoaded(true);
+        }
+
         // 4. Read/create users/{uid} cleanly (100% blank state for brand-new accounts, valid Firestore map)
         const userDocRef = doc(db, 'users', user.uid);
         const userSnap = await getDoc(userDocRef);
@@ -1235,6 +1279,28 @@ function MainApp() {
         if (userDocExisted) {
           const existingData = userSnap.data() as Record<string, unknown>;
           initialUserData = existingData;
+          const staleTrainerCoaches =
+            isCoachAccount &&
+            user.emailVerified &&
+            Array.isArray(existingData.coaches) &&
+            existingData.coaches.length > 0;
+          if (staleTrainerCoaches) {
+            try {
+              await updateDoc(userDocRef, {
+                coaches: [],
+                cn: {},
+                ts: Date.now(),
+              });
+              if (authEpochRef.current !== myEpoch) return;
+              initialUserData = {
+                ...existingData,
+                coaches: [],
+                cn: {},
+              };
+            } catch {
+              // ignore non-fatal unlink error
+            }
+          }
           if (pendingName && !isCoachAccount && user.emailVerified) {
             await updateDoc(
               userDocRef,
@@ -1246,17 +1312,19 @@ function MainApp() {
             );
             if (authEpochRef.current !== myEpoch) return;
             initialUserData = {
-              ...existingData,
+              ...initialUserData,
               name: pendingName,
               ath: pendingName.slice(0, 60),
             };
           }
-          const nextMyDoc = {
-            coaches: Array.isArray(initialUserData.coaches)
-              ? (initialUserData.coaches as string[])
-              : [],
-            cn: (initialUserData.cn as Record<string, string>) || {},
-          };
+          const nextMyDoc = isCoachAccount
+            ? { coaches: [], cn: {} }
+            : {
+                coaches: Array.isArray(initialUserData.coaches)
+                  ? (initialUserData.coaches as string[])
+                  : [],
+                cn: (initialUserData.cn as Record<string, string>) || {},
+              };
           myDocRef.current = nextMyDoc;
           setMyDoc(nextMyDoc);
           // Track existing remote meta signature immediately so local cache never overwrites remote
@@ -1374,10 +1442,20 @@ function MainApp() {
             if (authEpochRef.current !== myEpoch) return;
             if (!snap.metadata.hasPendingWrites && snap.exists()) {
               const d = snap.data() as Record<string, unknown>;
-              const nextMyDoc = {
-                coaches: Array.isArray(d.coaches) ? (d.coaches as string[]) : [],
-                cn: (d.cn as Record<string, string>) || {},
-              };
+              const liveCoaches = Array.isArray(d.coaches) ? (d.coaches as string[]) : [];
+              if (isCoachAccount && liveCoaches.length > 0 && user.emailVerified) {
+                void updateDoc(userDocRef, {
+                  coaches: [],
+                  cn: {},
+                  ts: Date.now(),
+                }).catch(() => {});
+              }
+              const nextMyDoc = isCoachAccount
+                ? { coaches: [], cn: {} }
+                : {
+                    coaches: liveCoaches,
+                    cn: (d.cn as Record<string, string>) || {},
+                  };
               myDocRef.current = nextMyDoc;
               setMyDoc(nextMyDoc);
 
@@ -1547,7 +1625,25 @@ function MainApp() {
                   remoteMeta &&
                   (remoteTs > (prev.mts || 0) || (!ownDocDone && remoteTs >= (prev.mts || 0)))
                 ) {
-                  const san = sanRemote(remoteMeta) as Partial<AppState>;
+                  const san = sanRemote(remoteMeta) as Partial<AppState> & {
+                    manualOwners?: Record<string, string>;
+                  };
+                  const remoteManualOwners =
+                    san.manualOwners && typeof san.manualOwners === 'object'
+                      ? san.manualOwners
+                      : {};
+                  const rawRemoteUsers = Array.isArray(san.users) ? san.users : prev.users;
+                  const ownedRemoteUsers = rawRemoteUsers.filter(
+                    (u) => !remoteManualOwners[u] || remoteManualOwners[u] === user.uid
+                  );
+                  const nextManualOwners: Record<string, string> = {};
+                  ownedRemoteUsers.forEach((u) => {
+                    if (!prev.linked?.[u]) {
+                      nextManualOwners[u] = user.uid;
+                    }
+                  });
+                  const ownedManualSet = new Set(Object.keys(nextManualOwners));
+
                   const localDataImages = (prev.annex || []).filter(
                     (a) => a.kind === 'img' && String(a.src || '').startsWith('data:')
                   );
@@ -1558,20 +1654,34 @@ function MainApp() {
                   });
 
                   // Replace own/unlinked plans cleanly with remote plans, preserving linked student cplans
-                  const nextPlans: Record<string, MonthPlan[]> = { ...(san.plans || {}) };
+                  const nextPlans: Record<string, MonthPlan[]> = {};
+                  for (const [k, v] of Object.entries((san.plans || {}) as Record<string, MonthPlan[]>)) {
+                    if (ownedManualSet.has(k)) {
+                      nextPlans[k] = v;
+                    }
+                  }
                   for (const linkedAth of Object.keys(prev.linked || {})) {
                     if (prev.plans[linkedAth]) {
                       nextPlans[linkedAth] = prev.plans[linkedAth];
                     }
                   }
 
-                  const remoteUsers = Array.isArray(san.users) ? san.users : prev.users;
                   const mergedUsers = Array.from(
-                    new Set([...remoteUsers, ...Object.keys(prev.linked || {})])
+                    new Set([...ownedRemoteUsers, ...Object.keys(prev.linked || {})])
                   );
 
                   const validUsersSet = new Set(mergedUsers);
-                  const filteredSessions = prev.sessions.filter((sess) => validUsersSet.has(sess.user));
+                  const filteredSessions = prev.sessions.filter(
+                    (sess) =>
+                      validUsersSet.has(sess.user) &&
+                      (Boolean(prev.linked?.[sess.user]) ||
+                        !sess.ownerUid ||
+                        sess.ownerUid === user.uid)
+                  );
+                  const ownedOrLinkedSet = new Set([
+                    ...Object.keys(prev.linked || {}),
+                    ...ownedManualSet,
+                  ]);
 
                   next = {
                     ...next,
@@ -1581,11 +1691,18 @@ function MainApp() {
                       : mergedUsers.includes(String(d.ath || ''))
                       ? String(d.ath)
                       : mergedUsers[0] || '',
+                    manualOwners: nextManualOwners,
                     plans: nextPlans,
                     sessions: filteredSessions,
-                    prs: Array.isArray(san.prs) ? san.prs : prev.prs,
-                    prx: Array.isArray(san.prx) ? san.prx : prev.prx,
-                    bwh: Array.isArray(san.bwh) ? san.bwh : prev.bwh,
+                    prs: (Array.isArray(san.prs) ? san.prs : prev.prs).filter((p) =>
+                      ownedOrLinkedSet.has(p.user)
+                    ),
+                    prx: (Array.isArray(san.prx) ? san.prx : prev.prx).filter((p) =>
+                      ownedOrLinkedSet.has(p.user)
+                    ),
+                    bwh: (Array.isArray(san.bwh) ? san.bwh : prev.bwh).filter((b) =>
+                      ownedOrLinkedSet.has(b.user)
+                    ),
                     annex: mergedAnnex,
                     axs: typeof san.axs === 'number' ? san.axs : prev.axs,
                     mts: remoteTs,
@@ -1601,18 +1718,9 @@ function MainApp() {
                       bwh: next.bwh,
                       annex: getSyncableAnnexes(next.annex),
                       axs: next.axs,
+                      manualOwners: nextManualOwners,
                     })
                   );
-                  changed = true;
-                }
-
-                if (remoteCplans && remoteCts > (prev.cts || 0)) {
-                  const sanCp = sanRemote(remoteCplans) as Record<string, MonthPlan[]>;
-                  next = {
-                    ...next,
-                    plans: { ...(next.plans || {}), ...sanCp },
-                    cts: remoteCts,
-                  };
                   changed = true;
                 }
 
@@ -1722,11 +1830,19 @@ function MainApp() {
 
                 const linkedUserNames = new Set(Object.keys(prev.linked || {}));
                 const studentSessions = prev.sessions.filter((s) => linkedUserNames.has(s.user));
-                const remoteOwn = remoteList.filter((s) => !linkedUserNames.has(s.user));
+                const remoteOwn = remoteList
+                  .filter(
+                    (s) =>
+                      !linkedUserNames.has(s.user) &&
+                      (!s.ownerUid || s.ownerUid === user.uid) &&
+                      (!prev.manualOwners?.[s.user] || prev.manualOwners[s.user] === user.uid)
+                  )
+                  .map((s) => (s.ownerUid ? s : { ...s, ownerUid: user.uid }));
 
                 const dirtyOwnById = new Map<string, TrainingSession>();
                 prev.sessions.forEach((ls) => {
                   if (!ls.id || linkedUserNames.has(ls.user)) return;
+                  if (ls.ownerUid && ls.ownerUid !== user.uid) return;
                   const safeSid = sanitizeSessionId(ls.id);
                   const key = `${user.uid}/${safeSid}`;
                   const localSig = buildFirestoreSessionSignature(ls);
@@ -1855,16 +1971,53 @@ function MainApp() {
 
           const unsubStudents = onSnapshot(
             query(collection(db, 'users'), where('coaches', 'array-contains', user.uid)),
-            (snap) => {
+            async (snap) => {
               if (authEpochRef.current !== myEpoch || snap.metadata.hasPendingWrites) return;
+              const seq = ++studentsSeqRef.current;
+
+              // Admins can verify roles/{stuUid} directly to exclude any promoted trainer immediately
+              if (resolvedRole.admin) {
+                const unknownIds = snap.docs
+                  .map((sd) => sd.id)
+                  .filter(
+                    (id) =>
+                      id !== user.uid && trainerUidCacheRef.current[id] === undefined
+                  );
+                if (unknownIds.length > 0) {
+                  await Promise.all(
+                    unknownIds.map(async (id) => {
+                      try {
+                        const rSnap = await getDoc(doc(db, 'roles', id));
+                        const rData = rSnap.exists() ? rSnap.data() : null;
+                        trainerUidCacheRef.current[id] = Boolean(
+                          rData && (rData.role === 'trainer' || rData.admin === true)
+                        );
+                      } catch {
+                        // Do not cache false on transient read error
+                      }
+                    })
+                  );
+                  if (authEpochRef.current !== myEpoch || studentsSeqRef.current !== seq) return;
+                }
+              }
+
               const nextLinked: Record<string, string> = {};
               const studentPlansMerge: Record<string, MonthPlan[]> = {};
               const studentHasRemoteCplans: Record<string, boolean> = {};
               const renamedPairs: Array<{ from: string; to: string }> = [];
+              const skippedTrainerNames = new Set<string>();
 
               snap.forEach((stuDoc) => {
                 if (stuDoc.id === user.uid) return;
                 const d = stuDoc.data();
+                if (trainerUidCacheRef.current[stuDoc.id] === true) {
+                  const candidate = cleanName(String(d.ath || d.name || ''));
+                  if (candidate) skippedTrainerNames.add(candidate);
+                  if (studentNameByUidRef.current[stuDoc.id]) {
+                    skippedTrainerNames.add(studentNameByUidRef.current[stuDoc.id]);
+                  }
+                  return;
+                }
                 const rawAth = cleanName(String(d.ath || ''));
                 let resolvedStuAth =
                   rawAth ||
@@ -1914,6 +2067,13 @@ function MainApp() {
                           sd.data() as Record<string, unknown>
                         );
                         if (!rawParsed) return;
+                        if (
+                          rawParsed.ownerUid &&
+                          rawParsed.ownerUid !== user.uid &&
+                          rawParsed.ownerUid !== stuDoc.id
+                        ) {
+                          return;
+                        }
                         stuSess.push({ ...rawParsed, user: liveAthName });
                       });
 
@@ -2018,7 +2178,10 @@ function MainApp() {
                 const removedLinkedNames = Object.keys(prev.linked || {}).filter(
                   (ath) => !nextLinked[ath] && !renameMap.has(ath)
                 );
-                const removedSet = new Set(removedLinkedNames);
+                const removedSet = new Set([
+                  ...removedLinkedNames,
+                  ...Array.from(skippedTrainerNames).filter((n) => !nextLinked[n]),
+                ]);
                 const nextPlans = { ...prev.plans };
 
                 renamedPairs.forEach(({ from, to }) => {
@@ -2436,6 +2599,7 @@ function MainApp() {
     async (inviteId: string, preferredName?: string) => {
       const currentMe = meRef.current;
       if (!currentMe || !currentMe.emailVerified) return;
+      if (roleRef.current.role === 'trainer' || roleRef.current.admin) return;
       const inv = invIn.find((i) => i.id === inviteId);
       const coachUid = inv?.coachUid || inviteId.split('_')[0];
       const coachName = inv?.coachName || 'Entrenador';
@@ -2602,11 +2766,15 @@ function MainApp() {
     const n = cleanName(rawName);
     if (!n) return 'Escribe un nombre válido.';
     if (S.users.some((u) => nz(u) === nz(n))) return 'Ya existe un perfil con ese nombre.';
+    const ownerId = meRef.current?.uid || '';
     setS((prev) => ({
       ...prev,
       users: [...prev.users, n],
       user: n,
       plans: { ...prev.plans, [n]: prev.plans[n] || [] },
+      ...(ownerId
+        ? { manualOwners: { ...(prev.manualOwners || {}), [n]: ownerId } }
+        : {}),
       pm: 0,
     }));
     return null;
@@ -2648,30 +2816,83 @@ function MainApp() {
         });
 
         await batchDeleteSessionDocs(stuUid, Array.from(allIds));
-        await updateDoc(doc(db, 'users', stuUid), {
-          cplans: {},
-          cts: Date.now(),
-        });
+        let unlinkedInCloud = false;
+        if (user) {
+          try {
+            const stuSnap = await getDoc(doc(db, 'users', stuUid));
+            if (stuSnap.exists()) {
+              const stuData = stuSnap.data() as Record<string, unknown>;
+              const prevCoaches = Array.isArray(stuData.coaches)
+                ? (stuData.coaches as string[])
+                : [];
+              const nextCoaches = prevCoaches.filter((c) => c !== user.uid);
+              const nextCn = {
+                ...(stuData.cn && typeof stuData.cn === 'object'
+                  ? (stuData.cn as Record<string, string>)
+                  : {}),
+              };
+              delete nextCn[user.uid];
+              await updateDoc(doc(db, 'users', stuUid), {
+                coaches: nextCoaches,
+                cn: nextCn,
+                cplans: {},
+                cts: Date.now(),
+              });
+              unlinkedInCloud = true;
+            }
+          } catch {
+            // Fallback for older Firestore rules: clear cplans & cts only
+          }
+        }
+        if (!unlinkedInCloud) {
+          await updateDoc(doc(db, 'users', stuUid), {
+            cplans: {},
+            cts: Date.now(),
+          });
+        }
+
+        if (studentUnsubsRef.current[stuUid]) {
+          studentUnsubsRef.current[stuUid]();
+          delete studentUnsubsRef.current[stuUid];
+        }
+        delete studentNameByUidRef.current[stuUid];
 
         for (const sid of allIds) {
           lastPushedSessionsRef.current.delete(`${stuUid}/${sid}`);
         }
-        lastPushedPlansRef.current[name] = JSON.stringify([]);
+        delete lastPushedPlansRef.current[name];
 
         const candidateUrls = collectStorageUrlsFromSessions([
           ...cur.sessions.filter((s) => s.user === name),
           ...remoteSessions,
         ]);
 
-        const nextState: AppState = {
+        const nextLinked = { ...(cur.linked || {}) };
+        const nextPlans = { ...cur.plans };
+        let nextUsers = cur.users;
+        if (unlinkedInCloud) {
+          delete nextLinked[name];
+          delete nextPlans[name];
+          nextUsers = cur.users.filter((u) => u !== name);
+        } else {
+          nextPlans[name] = [];
+        }
+
+        const nextState: AppState = normalizeState({
           ...cur,
+          linked: nextLinked,
+          users: nextUsers,
           sessions: cur.sessions.filter((s) => s.user !== name),
-          plans: { ...cur.plans, [name]: [] },
-        };
+          plans: nextPlans,
+        });
         setS(markRemoteState(nextState));
         await deleteUnusedStorageUrls(candidateUrls, collectStorageUrlsFromState(nextState));
         playActionCue('delete');
-        showToast('Sesiones y plan del atleta eliminados en Firebase');
+        showToast(
+          unlinkedInCloud
+            ? 'Atleta desvinculado y datos eliminados'
+            : 'Sesiones y plan del atleta eliminados en Firebase'
+        );
       } else if (user && user.emailVerified) {
         // Coach-managed profile: delete every Firestore session doc for this athlete + clean meta & Storage
         const monthIds = new Set((cur.plans[name] || []).map((m) => m.id).filter(Boolean));
@@ -2722,6 +2943,8 @@ function MainApp() {
         delete nextBwt[name];
         const nextProf = { ...(cur.prof || {}) };
         delete nextProf[name];
+        const nextManualOwners = { ...(cur.manualOwners || {}) };
+        delete nextManualOwners[name];
 
         const nextState: AppState = normalizeState({
           ...cur,
@@ -2732,6 +2955,7 @@ function MainApp() {
           plans: nextPlans,
           bwt: nextBwt,
           prof: nextProf,
+          manualOwners: nextManualOwners,
           sessions: cur.sessions.filter((s) => s.user !== name),
           prs: cur.prs.filter((p) => p.user !== name),
           prx: cur.prx.filter((p) => p.user !== name),
@@ -2744,14 +2968,19 @@ function MainApp() {
         for (const [k, v] of Object.entries(nextState.plans || {})) {
           if (!nextState.linked?.[k]) cleanOwnPlans[k] = v;
         }
+        const remainingManualUsers = nextState.users.filter((u) => !nextState.linked?.[u]);
+        remainingManualUsers.forEach((u) => {
+          nextManualOwners[u] = user.uid;
+        });
         const metaObj = stripUndefined({
-          users: nextState.users.filter((u) => !nextState.linked?.[u]),
+          users: remainingManualUsers,
           plans: cleanOwnPlans,
           prs: nextState.prs || [],
           prx: nextState.prx || [],
           bwh: nextState.bwh || [],
           annex: getSyncableAnnexes(nextState.annex),
           axs: nextState.axs ?? 1,
+          manualOwners: nextManualOwners,
         });
         const metaSerialized = JSON.stringify(metaObj);
         const nowTs = Date.now();
@@ -2835,6 +3064,8 @@ function MainApp() {
   const handleCreateManualSession = (date: string) => {
     const newId = uid();
     const author: 'coach' | 'atleta' = stateRef.current.role === 'coach' ? 'coach' : 'atleta';
+    const ownerUid =
+      author === 'coach' && !S.linked?.[S.user] ? meRef.current?.uid || undefined : undefined;
     const newSession: TrainingSession = {
       id: newId,
       user: S.user,
@@ -2844,6 +3075,7 @@ function MainApp() {
       exercises: [newEx('fuerza')],
       ts: Date.now(),
       updatedBy: author,
+      ...(ownerUid ? { ownerUid } : {}),
     };
     setS((prev) => ({ ...prev, sessions: [...prev.sessions, newSession] }));
     setDayPickerDate(null);

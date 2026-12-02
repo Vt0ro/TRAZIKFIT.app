@@ -69,11 +69,13 @@ service cloud.firestore {
     // ---------- Coach-Athlete Link Helpers ----------
     function linked(u) {
       return exists(/databases/$(database)/documents/users/$(u))
+        && !isTrainerUid(u)
         && request.auth.uid in get(/databases/$(database)/documents/users/$(u)).data.coaches;
     }
     function inviteOk(c) {
       return isVerified()
         && isValidId(c)
+        && !isTrainerUid(request.auth.uid)
         && exists(/databases/$(database)/documents/invites/$(c + '_' + myEmail()))
         && get(/databases/$(database)/documents/invites/$(c + '_' + myEmail())).data.coachUid == c
         && get(/databases/$(database)/documents/invites/$(c + '_' + myEmail())).data.to == myEmail()
@@ -89,6 +91,15 @@ service cloud.firestore {
             && added.hasAny([nc[nc.size() - 1]].toSet())
             && inviteOk(nc[nc.size() - 1]))
       );
+    }
+    function trainerSelfUnlinkOk() {
+      let nc = incoming().coaches;
+      let oc = existing().coaches;
+      return nc is list
+        && oc.toSet().difference(nc.toSet()) == [request.auth.uid].toSet()
+        && nc.toSet().difference(oc.toSet()).size() == 0
+        && nc.size() == oc.size() - 1
+        && incoming().cn.keys().toSet().difference(existing().cn.keys().toSet()).size() == 0;
     }
 
     // ---------- Validation Blueprints ----------
@@ -164,13 +175,13 @@ service cloud.firestore {
     match /users/{uid} {
       allow get: if isSignedIn() && isValidId(uid) && (
         request.auth.uid == uid
-        || (isTrainer() && request.auth.uid in existing().coaches)
+        || (isTrainer() && !isTrainerUid(uid) && request.auth.uid in existing().coaches)
         || isAdmin()
       );
       allow list: if isSignedIn() && (
-        request.auth.uid == uid
-        || (isTrainer() && request.auth.uid in existing().coaches)
-        || isAdmin()
+        isAdmin()
+        || request.auth.uid == uid
+        || (isTrainer() && !isTrainerUid(uid) && request.auth.uid in existing().coaches)
       );
 
       allow create: if isVerified() && isValidId(uid)
@@ -181,20 +192,21 @@ service cloud.firestore {
       allow update: if isVerified() && isValidId(uid) && isValidUserData(incoming()) && (
         (request.auth.uid == uid && coachesOk()
           && incoming().diff(existing()).affectedKeys().hasOnly(['coaches', 'cn', 'name', 'email', 'ath', 'ts', 'meta']))
-        || (isTrainer() && request.auth.uid in existing().coaches
+        || (isTrainer() && !isTrainerUid(uid) && request.auth.uid in existing().coaches
             && incoming().diff(existing()).affectedKeys().hasOnly(['cplans', 'cts']))
+        || (isTrainer() && request.auth.uid in existing().coaches
+            && trainerSelfUnlinkOk()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['coaches', 'cn', 'cplans', 'cts']))
       );
 
       match /sessions/{sid} {
         allow get: if isSignedIn() && isValidId(uid) && isValidId(sid) && (
           request.auth.uid == uid
           || (isTrainer() && linked(uid))
-          || isAdmin()
         );
         allow list: if isSignedIn() && (
           request.auth.uid == uid
           || (isTrainer() && linked(uid))
-          || isAdmin()
         );
         allow create: if isVerified() && isValidId(uid) && isValidId(sid)
           && isValidSession(incoming(), sid) && (

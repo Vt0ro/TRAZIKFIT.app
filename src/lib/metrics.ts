@@ -762,6 +762,7 @@ export function createEmptyAuthState(prev?: Partial<AppState>): AppState {
     platform: 'auto',
     code: '',
     linked: {},
+    manualOwners: {},
     mts: 0,
     cts: 0,
     ...(prev?.snd ? { snd: prev.snd } : {}),
@@ -771,12 +772,16 @@ export function createEmptyAuthState(prev?: Partial<AppState>): AppState {
 
 export function loadInitialState(): AppState {
   try {
-    const rawStr = localStorage.getItem('plan_v1');
-    const parsed = rawStr ? (JSON.parse(rawStr) as Partial<AppState>) : {};
-    const hasCloudCtx = Boolean(localStorage.getItem('plan_v1_cloud_ctx'));
-    if (!hasCloudCtx) {
+    const cloudCtx = localStorage.getItem('plan_v1_cloud_ctx') || '';
+    if (!cloudCtx) {
+      const rawStr = localStorage.getItem('plan_v1');
+      const parsed = rawStr ? (JSON.parse(rawStr) as Partial<AppState>) : {};
       return createEmptyAuthState(parsed);
     }
+    const uidPart = cloudCtx.includes(':') ? cloudCtx.split(':')[1] : '';
+    const scopedRaw = uidPart ? localStorage.getItem(`plan_v1_${uidPart}`) : null;
+    const rawStr = scopedRaw || localStorage.getItem('plan_v1');
+    const parsed = rawStr ? (JSON.parse(rawStr) as Partial<AppState>) : {};
     return normalizeState(parsed);
   } catch {
     return createEmptyAuthState();

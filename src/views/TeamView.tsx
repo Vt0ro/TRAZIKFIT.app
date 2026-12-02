@@ -146,8 +146,10 @@ export function TeamView({
                       {u === S.user && (
                         <span className="text-[11px] font-medium text-[var(--ac2)]">· activo</span>
                       )}
-                      {isLinked && (
+                      {isLinked ? (
                         <span className="text-[10px] font-semibold text-emerald-400">· Google</span>
+                      ) : (
+                        <span className="text-[10px] font-medium text-[var(--mut)]">· Privado (sin cuenta)</span>
                       )}
                     </div>
                     <p className="text-xs text-[var(--mut)] mt-0.5 truncate">

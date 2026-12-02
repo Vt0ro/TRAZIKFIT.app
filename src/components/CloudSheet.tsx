@@ -274,60 +274,62 @@ export function CloudSheet({
               </div>
             )}
 
-            <div className="tf-card p-4 space-y-2">
-              <b className="text-sm block">Mi entrenador</b>
-              {coaches.length > 0 ? (
-                coaches.map((u) => (
-                  <div
-                    key={u}
-                    className="pt-2 border-t border-[var(--line)]/60 space-y-2 text-xs"
-                  >
-                    <div className="flex items-center justify-between">
-                      <span>{myDoc.cn?.[u] || 'Entrenador'}</span>
-                      <button
-                        type="button"
-                        onClick={() => setConfirmUnlinkUid(u)}
-                        className="text-[var(--danger)] px-2 cursor-pointer"
-                      >
-                        Quitar
-                      </button>
-                    </div>
-                    {confirmUnlinkUid === u && (
-                      <div className="p-2.5 rounded-xl bg-[var(--surface-2)] border border-[var(--line)] space-y-2">
-                        <p className="text-[11px] text-[var(--mut)] leading-relaxed">
-                          {coaches.length === 1
-                            ? 'Al quitar a tu único entrenador necesitarás una nueva invitación por correo para volver a entrar.'
-                            : '¿Desvincular a este entrenador?'}
-                        </p>
-                        <div className="flex gap-2">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setConfirmUnlinkUid(null);
-                              onUnlinkCoach(u);
-                            }}
-                            className="flex-1 min-h-[34px] rounded-lg bg-[var(--danger)]/20 text-[var(--danger)] font-semibold cursor-pointer"
-                          >
-                            Confirmar
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setConfirmUnlinkUid(null)}
-                            className="flex-1 min-h-[34px] rounded-lg border border-[var(--line)] cursor-pointer"
-                          >
-                            Cancelar
-                          </button>
-                        </div>
+            {!isCoach && (
+              <div className="tf-card p-4 space-y-2">
+                <b className="text-sm block">Mi entrenador</b>
+                {coaches.length > 0 ? (
+                  coaches.map((u) => (
+                    <div
+                      key={u}
+                      className="pt-2 border-t border-[var(--line)]/60 space-y-2 text-xs"
+                    >
+                      <div className="flex items-center justify-between">
+                        <span>{myDoc.cn?.[u] || 'Entrenador'}</span>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmUnlinkUid(u)}
+                          className="text-[var(--danger)] px-2 cursor-pointer"
+                        >
+                          Quitar
+                        </button>
                       </div>
-                    )}
-                  </div>
-                ))
-              ) : (
-                <p className="text-xs text-[var(--mut)]">
-                  Si tu entrenador te invita, la invitación aparecerá aquí al iniciar sesión.
-                </p>
-              )}
-            </div>
+                      {confirmUnlinkUid === u && (
+                        <div className="p-2.5 rounded-xl bg-[var(--surface-2)] border border-[var(--line)] space-y-2">
+                          <p className="text-[11px] text-[var(--mut)] leading-relaxed">
+                            {coaches.length === 1
+                              ? 'Al quitar a tu único entrenador necesitarás una nueva invitación por correo para volver a entrar.'
+                              : '¿Desvincular a este entrenador?'}
+                          </p>
+                          <div className="flex gap-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setConfirmUnlinkUid(null);
+                                onUnlinkCoach(u);
+                              }}
+                              className="flex-1 min-h-[34px] rounded-lg bg-[var(--danger)]/20 text-[var(--danger)] font-semibold cursor-pointer"
+                            >
+                              Confirmar
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmUnlinkUid(null)}
+                              className="flex-1 min-h-[34px] rounded-lg border border-[var(--line)] cursor-pointer"
+                            >
+                              Cancelar
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  ))
+                ) : (
+                  <p className="text-xs text-[var(--mut)]">
+                    Si tu entrenador te invita, la invitación aparecerá aquí al iniciar sesión.
+                  </p>
+                )}
+              </div>
+            )}
           </>
         )}
 

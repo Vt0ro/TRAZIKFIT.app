@@ -74,6 +74,7 @@ export interface TrainingSession {
   ts?: number;
   finishedAt?: number;
   updatedBy?: 'coach' | 'atleta';
+  ownerUid?: string;
 }
 
 export interface PlanExercise {
@@ -203,6 +204,7 @@ export interface AppState {
   platform?: PlatformMode;
   code: string;
   linked: Record<string, string>;
+  manualOwners?: Record<string, string>;
   lbl?: LabelCustom;
   iv?: IntervalSettings;
   snd?: SoundSettings;
