@@ -1,8 +1,27 @@
-import { useEffect, useState } from 'react';
-import { ChevronRight, Play, Plus, Timer, Trash2, Upload } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { Reorder, useDragControls } from 'motion/react';
+import {
+  ChevronRight,
+  ClipboardPaste,
+  Copy,
+  GripVertical,
+  Play,
+  Plus,
+  Timer,
+  Trash2,
+  Upload,
+} from 'lucide-react';
 import { haptic, unlockAudio } from '../lib/audioHaptics';
 import { WD, exFrom, iso, mon, nz, pRest, pd, secs, todayStr, uid } from '../lib/metrics';
-import type { AppState, Block, CircuitIntervalTarget, MonthPlan, PlanExercise } from '../types/trazik';
+import type {
+  AnnexItem,
+  AppState,
+  Block,
+  CircuitIntervalTarget,
+  DayPlan,
+  MonthPlan,
+  PlanExercise,
+} from '../types/trazik';
 
 interface PlanViewProps {
   S: AppState;
@@ -18,6 +37,632 @@ interface PlanViewProps {
   ) => Promise<string>;
   onDeleteMonth?: (monthIndex: number) => void;
   onDeleteAnnex?: (annexId: string) => void;
+}
+
+interface CopiedDayClip {
+  fromMonthId: string;
+  fromMonthName: string;
+  day: DayPlan;
+  annexes: AnnexItem[];
+}
+
+interface CopiedBlockClip {
+  fromLabel: string;
+  block: Block;
+  annexes: AnnexItem[];
+}
+
+function collectAnnexesForDay(allAnnex: AnnexItem[], monthId: string, d: DayPlan): AnnexItem[] {
+  const names = new Set<string>();
+  d.b.forEach((b) => b[1].forEach((x) => names.add(nz(x.n))));
+  return allAnnex.filter((a) => a.m === monthId && names.has(nz(a.name)));
+}
+
+function collectAnnexesForBlock(allAnnex: AnnexItem[], monthId: string, b: Block): AnnexItem[] {
+  const names = new Set<string>();
+  b[1].forEach((x) => names.add(nz(x.n)));
+  return allAnnex.filter((a) => a.m === monthId && names.has(nz(a.name)));
+}
+
+function mergeClonedAnnexes(
+  existing: AnnexItem[],
+  incoming: AnnexItem[],
+  targetMonthId: string
+): AnnexItem[] {
+  if (!incoming.length) return existing;
+  const out = [...existing];
+  for (const a of incoming) {
+    const dup = out.some(
+      (x) =>
+        x.m === targetMonthId &&
+        nz(x.name) === nz(a.name) &&
+        x.kind === a.kind &&
+        x.src === a.src
+    );
+    if (!dup) {
+      out.push({
+        ...structuredClone(a),
+        id: uid(),
+        m: targetMonthId,
+      });
+    }
+  }
+  return out;
+}
+
+function isDayBlankPlaceholder(d: DayPlan): boolean {
+  return (
+    !(d.t || '').trim() &&
+    !(d.note || '').trim() &&
+    d.b.every((blk) => blk[1].length === 0)
+  );
+}
+
+interface PlanBlockItemProps {
+  blockKey: string;
+  b: Block;
+  bi: number;
+  di: number;
+  blocksCount: number;
+  M: MonthPlan;
+  S: AppState;
+  videoDrafts: Record<string, string>;
+  setVideoDrafts: React.Dispatch<React.SetStateAction<Record<string, string>>>;
+  onUpdateState: (updater: (prev: AppState) => AppState) => void;
+  updateMonth: (fn: (m: MonthPlan) => MonthPlan) => void;
+  onDeleteBlock: (di: number, bi: number) => void;
+  onCopyBlock: (di: number, bi: number) => void;
+  onImageUpload: (di: number, bi: number, xi: number, file: File) => void;
+  onStartCircuitIntervals: (target: CircuitIntervalTarget) => void;
+  onDeleteAnnex?: (annexId: string) => void;
+}
+
+function PlanBlockItem({
+  blockKey,
+  b,
+  bi,
+  di,
+  blocksCount,
+  M,
+  S,
+  videoDrafts,
+  setVideoDrafts,
+  onUpdateState,
+  updateMonth,
+  onDeleteBlock,
+  onCopyBlock,
+  onImageUpload,
+  onStartCircuitIntervals,
+  onDeleteAnnex,
+}: PlanBlockItemProps) {
+  const dragControls = useDragControls();
+  const isCirc = !!(b[2] && b[2].c);
+  const d = M.d[di];
+
+  return (
+    <Reorder.Item
+      value={blockKey}
+      dragListener={false}
+      dragControls={dragControls}
+      as="div"
+      layout="position"
+      whileDrag={{
+        scale: 1.015,
+        boxShadow: '0 14px 34px -10px rgba(0, 0, 0, 0.48)',
+        zIndex: 30,
+      }}
+      transition={{ type: 'spring', stiffness: 460, damping: 36 }}
+      className={`rounded-xl border p-3 space-y-2.5 relative ${
+        isCirc
+          ? 'border-[var(--ac)]/35 bg-[var(--surface-2)]/85'
+          : 'border-[var(--line)]/70 bg-[var(--surface)]'
+      }`}
+    >
+      <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
+        <button
+          type="button"
+          onPointerDown={(e) => {
+            haptic('light');
+            dragControls.start(e);
+          }}
+          aria-label="Deslizar bloque para cambiar de lugar"
+          title="Mantén y desliza para mover bloque"
+          className="p-1.5 -ml-1 rounded-lg text-[var(--mut)] hover:text-[var(--ac2)] hover:bg-[var(--surface-2)] touch-none select-none cursor-grab active:cursor-grabbing shrink-0"
+        >
+          <GripVertical className="w-4 h-4" />
+        </button>
+        <input
+          type="text"
+          className="tf-input flex-1 min-w-0 w-full px-3 py-1.5 text-sm font-semibold text-[var(--ac2)]"
+          value={b[0]}
+          onChange={(e) =>
+            updateMonth((m) => {
+              m.d[di].b[bi][0] = e.target.value;
+              return m;
+            })
+          }
+        />
+        <button
+          type="button"
+          onClick={() => {
+            haptic('light');
+            updateMonth((m) => {
+              const blk = m.d[di].b[bi];
+              if (blk[2] && blk[2].c) blk[2].c = 0;
+              else {
+                blk[2] = {
+                  r: 3,
+                  rest: '90s',
+                  iw: 40,
+                  it: 10,
+                  ip: 10,
+                  ...(blk[2] || {}),
+                  c: 1,
+                  iv: true,
+                };
+              }
+              return m;
+            });
+          }}
+          className={`min-h-[34px] px-2.5 sm:px-3 rounded-lg text-xs font-medium border cursor-pointer shrink-0 ${
+            isCirc
+              ? 'bg-[var(--ac)] border-[var(--ac)] text-white'
+              : 'bg-[var(--surface-2)] border-[var(--line)] text-[var(--tx)]'
+          }`}
+        >
+          Circuito
+        </button>
+        <button
+          type="button"
+          onClick={() => onCopyBlock(di, bi)}
+          aria-label="Copiar bloque"
+          title="Copiar bloque para pegar en otro día o mes"
+          className="min-h-[34px] px-2 rounded-lg border border-[var(--line)] bg-[var(--surface-2)] text-[var(--mut)] hover:text-[var(--ac2)] hover:border-[var(--ac2)]/40 cursor-pointer shrink-0 inline-flex items-center justify-center"
+        >
+          <Copy className="w-3.5 h-3.5" />
+        </button>
+        {!b[1].length && blocksCount > 1 && (
+          <button
+            type="button"
+            onClick={() => onDeleteBlock(di, bi)}
+            aria-label="Eliminar bloque vacío"
+            className="p-1.5 text-[var(--danger)] cursor-pointer shrink-0"
+          >
+            ✕
+          </button>
+        )}
+      </div>
+
+      {isCirc && (
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center gap-3">
+            <label className="text-xs text-[var(--mut)] flex items-center gap-1.5">
+              Rondas
+              <input
+                type="text"
+                inputMode="numeric"
+                className="tf-input w-16 px-2 py-1 text-center text-sm"
+                value={b[2]?.r ?? 3}
+                onChange={(e) =>
+                  updateMonth((m) => {
+                    const cfg = (m.d[di].b[bi][2] = m.d[di].b[bi][2] || {
+                      c: 1,
+                      r: 3,
+                      rest: '90s',
+                    });
+                    cfg.r = e.target.value;
+                    return m;
+                  })
+                }
+              />
+            </label>
+            <label className="text-xs text-[var(--mut)] flex items-center gap-1.5">
+              Desc. entre rondas
+              <input
+                type="text"
+                className="tf-input w-24 px-2 py-1 text-center text-sm"
+                value={b[2]?.rest ?? ''}
+                onChange={(e) =>
+                  updateMonth((m) => {
+                    const cfg = (m.d[di].b[bi][2] = m.d[di].b[bi][2] || {
+                      c: 1,
+                      r: 3,
+                      rest: '90s',
+                    });
+                    cfg.rest = e.target.value;
+                    return m;
+                  })
+                }
+              />
+            </label>
+            <span className="min-h-[30px] px-2.5 rounded-lg text-[11px] font-semibold bg-[var(--ac)]/20 border border-[var(--ac2)]/35 text-[var(--ac2)] inline-flex items-center gap-1.5">
+              <Timer className="w-3.5 h-3.5" />
+              <span>Vinculado automáticamente a intervalos</span>
+            </span>
+          </div>
+
+          <div className="rounded-xl border border-[var(--ac)]/25 bg-[var(--surface)]/70 p-2.5 space-y-2">
+            <div className="grid grid-cols-3 gap-2 min-w-0">
+              <label className="text-[11px] text-[var(--mut)] min-w-0">
+                Prep (s)
+                <input
+                  type="number"
+                  min={0}
+                  max={120}
+                  inputMode="numeric"
+                  className="tf-input w-full min-w-0 mt-1 px-2 py-1 text-center text-xs font-semibold tabular-nums"
+                  value={b[2]?.ip ?? 10}
+                  onChange={(e) =>
+                    updateMonth((m) => {
+                      const cfg = (m.d[di].b[bi][2] = m.d[di].b[bi][2] || {
+                        c: 1,
+                        r: 3,
+                        rest: '90s',
+                        iv: true,
+                      });
+                      cfg.iv = true;
+                      cfg.ip = Math.max(0, Math.min(120, parseInt(e.target.value) || 0));
+                      return m;
+                    })
+                  }
+                />
+              </label>
+              <label className="text-[11px] text-[var(--mut)] min-w-0">
+                Estación (s)
+                <input
+                  type="number"
+                  min={5}
+                  max={3600}
+                  inputMode="numeric"
+                  className="tf-input w-full min-w-0 mt-1 px-2 py-1 text-center text-xs font-semibold tabular-nums"
+                  value={b[2]?.iw ?? 40}
+                  onChange={(e) =>
+                    updateMonth((m) => {
+                      const cfg = (m.d[di].b[bi][2] = m.d[di].b[bi][2] || {
+                        c: 1,
+                        r: 3,
+                        rest: '90s',
+                        iv: true,
+                      });
+                      cfg.iv = true;
+                      cfg.iw = Math.max(5, Math.min(3600, parseInt(e.target.value) || 5));
+                      return m;
+                    })
+                  }
+                />
+              </label>
+              <label className="text-[11px] text-[var(--mut)] min-w-0">
+                Cambio (s)
+                <input
+                  type="number"
+                  min={0}
+                  max={300}
+                  inputMode="numeric"
+                  className="tf-input w-full min-w-0 mt-1 px-2 py-1 text-center text-xs font-semibold tabular-nums"
+                  value={b[2]?.it ?? 10}
+                  onChange={(e) =>
+                    updateMonth((m) => {
+                      const cfg = (m.d[di].b[bi][2] = m.d[di].b[bi][2] || {
+                        c: 1,
+                        r: 3,
+                        rest: '90s',
+                        iv: true,
+                      });
+                      cfg.iv = true;
+                      cfg.it = Math.max(0, Math.min(300, parseInt(e.target.value) || 0));
+                      return m;
+                    })
+                  }
+                />
+              </label>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[10.5px] text-[var(--mut)]">
+                Ejercicios «por tiempo» usan su duración propia en Intervalos.
+              </span>
+              {b[1].length > 0 && d && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    unlockAudio();
+                    haptic('medium');
+                    const cfg = b[2];
+                    onStartCircuitIntervals({
+                      id: `plan:${M.id || 'm'}:${di}:${bi}`,
+                      title: `${M.n} · ${d.n} · ${b[0]}`,
+                      rounds: Math.max(1, parseInt(String(cfg?.r)) || 3),
+                      roundRestSec: pRest(cfg?.rest),
+                      workSec: cfg?.iw && cfg.iw > 0 ? cfg.iw : 40,
+                      transSec: cfg?.it !== undefined ? cfg.it : 10,
+                      prepSec: cfg?.ip !== undefined ? cfg.ip : 10,
+                      exercises: b[1].map((ex) => ({
+                        name: ex.n,
+                        workSec: ex.mt === 'time' ? secs(ex.r) || undefined : undefined,
+                      })),
+                    });
+                  }}
+                  className="tf-btn-pri px-2.5 py-1 rounded-lg text-[11px] font-semibold inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                >
+                  <Play className="w-3 h-3" /> Probar
+                </button>
+              )}
+            </div>
+          </div>
+
+          <p className="text-[11px] text-[var(--mut)]">
+            Estaciones: los ejercicios de este bloque se hacen seguidos, una ronda tras otra.
+          </p>
+        </div>
+      )}
+
+      {/* Exercises in Block */}
+      <div className="divide-y divide-[var(--line)]/50">
+        {b[1].map((x, xi) => {
+          const draftKey = `${blockKey},${xi}`;
+          const exAnnexes = S.annex.filter(
+            (a) => a.m === M.id && nz(a.name) === nz(x.n)
+          );
+          const updateEx = (patch: Partial<PlanExercise>) => {
+            updateMonth((m) => {
+              Object.assign(m.d[di].b[bi][1][xi], patch);
+              return m;
+            });
+          };
+
+          return (
+            <div key={xi} className="py-3 space-y-2">
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  className="tf-input flex-1 px-3 py-2 text-sm font-semibold"
+                  value={x.n}
+                  onChange={(e) => {
+                    const oldName = nz(x.n);
+                    const nextName = e.target.value;
+                    onUpdateState((prev) => {
+                      const list = [...(prev.plans[prev.user] || [])];
+                      const mCopy = structuredClone(list[prev.pm]);
+                      mCopy.d[di].b[bi][1][xi].n = nextName;
+                      list[prev.pm] = mCopy;
+                      const nextAnnex = prev.annex.map((a) =>
+                        a.m === M.id && nz(a.name) === oldName
+                          ? { ...a, name: nextName }
+                          : a
+                      );
+                      return {
+                        ...prev,
+                        plans: { ...prev.plans, [prev.user]: list },
+                        annex: nextAnnex,
+                      };
+                    });
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateMonth((m) => {
+                      m.d[di].b[bi][1].splice(xi, 1);
+                      return m;
+                    })
+                  }
+                  aria-label="Eliminar ejercicio"
+                  className="p-2 text-[var(--danger)] cursor-pointer"
+                >
+                  ✕
+                </button>
+              </div>
+
+              <div
+                className={`grid gap-2 ${
+                  isCirc ? 'grid-cols-2' : 'grid-cols-2 sm:grid-cols-4'
+                }`}
+              >
+                {!isCirc && (
+                  <label className="text-[11px] text-[var(--mut)]">
+                    Series
+                    <input
+                      type="text"
+                      className="tf-input w-full mt-1 px-2 py-2 text-center text-sm tabular-nums"
+                      value={x.s ?? ''}
+                      onChange={(e) => updateEx({ s: e.target.value })}
+                    />
+                  </label>
+                )}
+                <label className="text-[11px] text-[var(--mut)]">
+                  {isCirc
+                    ? x.mt === 'time'
+                      ? 'Tiempo'
+                      : 'Reps'
+                    : x.mt === 'time'
+                    ? 'Tiempo (mm:ss)'
+                    : 'Reps'}
+                  <input
+                    type="text"
+                    className="tf-input w-full mt-1 px-2 py-2 text-center text-sm tabular-nums"
+                    value={x.r ?? ''}
+                    onChange={(e) => updateEx({ r: e.target.value })}
+                  />
+                </label>
+                <label className="text-[11px] text-[var(--mut)]">
+                  {x.bw ? 'Lastre (+kg)' : 'Kg'}
+                  <input
+                    type="text"
+                    className="tf-input w-full mt-1 px-2 py-2 text-center text-sm tabular-nums"
+                    value={x.kg ?? ''}
+                    onChange={(e) => updateEx({ kg: e.target.value })}
+                  />
+                </label>
+                {!isCirc && (
+                  <label className="text-[11px] text-[var(--mut)]">
+                    Desc.
+                    <input
+                      type="text"
+                      className="tf-input w-full mt-1 px-2 py-2 text-center text-sm tabular-nums"
+                      value={x.rest ?? ''}
+                      onChange={(e) => updateEx({ rest: e.target.value })}
+                    />
+                  </label>
+                )}
+              </div>
+
+              <div className="flex flex-wrap gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => updateEx({ mt: '' })}
+                  className={`min-h-[34px] px-3 rounded-lg text-xs font-medium border cursor-pointer ${
+                    x.mt !== 'time'
+                      ? 'bg-[var(--ac)] border-[var(--ac)] text-white'
+                      : 'bg-[var(--surface-2)] border-[var(--line)]'
+                  }`}
+                >
+                  Reps
+                </button>
+                <button
+                  type="button"
+                  onClick={() => updateEx({ mt: 'time' })}
+                  className={`min-h-[34px] px-3 rounded-lg text-xs font-medium border cursor-pointer ${
+                    x.mt === 'time'
+                      ? 'bg-[var(--ac)] border-[var(--ac)] text-white'
+                      : 'bg-[var(--surface-2)] border-[var(--line)]'
+                  }`}
+                >
+                  Tiempo
+                </button>
+                <button
+                  type="button"
+                  onClick={() => updateEx({ bw: x.bw ? '' : '1' })}
+                  className={`min-h-[34px] px-3 rounded-lg text-xs font-medium border cursor-pointer ${
+                    x.bw
+                      ? 'bg-[var(--ac)] border-[var(--ac)] text-white'
+                      : 'bg-[var(--surface-2)] border-[var(--line)]'
+                  }`}
+                >
+                  {x.bw ? '✓ ' : ''}Usar mi peso corporal
+                </button>
+              </div>
+
+              <input
+                type="text"
+                className="tf-input w-full px-3 py-2 text-xs"
+                placeholder="Comentarios y observaciones del ejercicio"
+                value={x.o || ''}
+                onChange={(e) => updateEx({ o: e.target.value })}
+              />
+
+              {/* Annexes Section */}
+              <div className="pt-1 space-y-2">
+                <span className="block text-[11px] text-[var(--mut)]">
+                  Anexo de {M.n}
+                </span>
+                {exAnnexes.map((a) => (
+                  <div key={a.id} className="flex items-center gap-2">
+                    {a.kind === 'img' ? (
+                      <img
+                        src={a.src}
+                        alt={a.name}
+                        className="h-14 rounded-lg border border-[var(--line)]"
+                      />
+                    ) : (
+                      <a
+                        href={a.src}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="flex-1 min-w-0 text-xs text-[var(--ac2)] break-all hover:underline"
+                      >
+                        ▶ {a.src}
+                      </a>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (onDeleteAnnex) {
+                          onDeleteAnnex(a.id);
+                        } else {
+                          onUpdateState((prev) => ({
+                            ...prev,
+                            annex: prev.annex.filter((it) => it.id !== a.id),
+                          }));
+                        }
+                      }}
+                      className="p-1.5 text-[var(--danger)] cursor-pointer"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                ))}
+                <div className="flex gap-2">
+                  <input
+                    type="url"
+                    className="tf-input flex-1 px-3 py-1.5 text-xs"
+                    placeholder="Link de video (YouTube, Instagram…)"
+                    value={videoDrafts[draftKey] || ''}
+                    onChange={(e) =>
+                      setVideoDrafts((prev) => ({
+                        ...prev,
+                        [draftKey]: e.target.value,
+                      }))
+                    }
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const url = (videoDrafts[draftKey] || '').trim();
+                      if (!/^https?:\/\//.test(url)) return;
+                      onUpdateState((prev) => ({
+                        ...prev,
+                        annex: [
+                          ...prev.annex,
+                          { id: uid(), name: x.n, kind: 'vid', src: url, m: M.id },
+                        ],
+                      }));
+                      setVideoDrafts((prev) => ({ ...prev, [draftKey]: '' }));
+                    }}
+                    className="tf-btn-pri px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"
+                  >
+                    Agregar
+                  </button>
+                </div>
+                <label className="inline-flex items-center gap-1.5 min-h-[34px] px-3 rounded-lg border border-[var(--line)] bg-[var(--surface-2)] text-xs font-medium cursor-pointer">
+                  Subir imagen
+                  <input
+                    type="file"
+                    accept="image/*"
+                    hidden
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) onImageUpload(di, bi, xi, f);
+                    }}
+                  />
+                </label>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      <button
+        type="button"
+        onClick={() => {
+          haptic('light');
+          updateMonth((m) => {
+            m.d[di].b[bi][1].push({
+              n: 'Nuevo ejercicio',
+              s: 3,
+              r: 8,
+              kg: '',
+              rest: '2min',
+              o: '',
+              l: '',
+            });
+            return m;
+          });
+        }}
+        className="w-full min-h-[40px] rounded-xl border border-dashed border-[var(--line)] text-xs text-[var(--mut)] hover:text-[var(--tx)] cursor-pointer"
+      >
+        + Ejercicio
+      </button>
+    </Reorder.Item>
+  );
 }
 
 export function PlanView({
@@ -37,6 +682,10 @@ export function PlanView({
   const [videoDrafts, setVideoDrafts] = useState<Record<string, string>>({});
   const [zoomedSrc, setZoomedSrc] = useState<string | null>(null);
   const [confirmDeleteMonth, setConfirmDeleteMonth] = useState(false);
+  const [copiedDay, setCopiedDay] = useState<CopiedDayClip | null>(null);
+  const [copiedBlock, setCopiedBlock] = useState<CopiedBlockClip | null>(null);
+
+  const blockKeysRef = useRef<Record<string, string[]>>({});
 
   useEffect(() => {
     setConfirmDeleteMonth(false);
@@ -53,6 +702,27 @@ export function PlanView({
       if (!list[idx]) return prev;
       list[idx] = fn(structuredClone(list[idx]));
       return { ...prev, plans: { ...prev.plans, [prev.user]: list } };
+    });
+  };
+
+  const getDayKey = (user: string, monthId: string, di: number) =>
+    `${user}:${monthId}:${di}`;
+
+  const getBlockKeys = (dayKey: string, count: number): string[] => {
+    const prev = blockKeysRef.current[dayKey] || [];
+    if (prev.length === count) return prev;
+    const next = prev.slice(0, count);
+    while (next.length < count) {
+      next.push(`blk_${uid()}_${next.length}`);
+    }
+    blockKeysRef.current[dayKey] = next;
+    return next;
+  };
+
+  const clearMonthBlockKeys = (user: string, monthId: string) => {
+    const prefix = `${user}:${monthId}:`;
+    Object.keys(blockKeysRef.current).forEach((k) => {
+      if (k.startsWith(prefix)) delete blockKeysRef.current[k];
     });
   };
 
@@ -304,6 +974,238 @@ export function PlanView({
     reader.readAsDataURL(file);
   };
 
+  const handleReorderBlocks = (di: number, nextKeys: string[]) => {
+    if (!M) return;
+    const day = M.d[di];
+    if (!day) return;
+    const dayKey = getDayKey(S.user, M.id, di);
+    const prevKeys = getBlockKeys(dayKey, day.b.length);
+    const indexByKey = new Map(prevKeys.map((k, idx) => [k, idx]));
+    blockKeysRef.current[dayKey] = nextKeys;
+    updateMonth((m) => {
+      const currentBlocks = m.d[di]?.b || [];
+      const reordered = nextKeys
+        .map((k) => {
+          const oldIdx = indexByKey.get(k);
+          return oldIdx !== undefined ? currentBlocks[oldIdx] : undefined;
+        })
+        .filter((blk): blk is Block => Boolean(blk));
+      if (reordered.length === currentBlocks.length) {
+        m.d[di].b = reordered;
+      }
+      return m;
+    });
+  };
+
+  const handleDeleteBlock = (di: number, bi: number) => {
+    if (!M) return;
+    const dayKey = getDayKey(S.user, M.id, di);
+    const cur = [...(blockKeysRef.current[dayKey] || [])];
+    cur.splice(bi, 1);
+    blockKeysRef.current[dayKey] = cur;
+    updateMonth((m) => {
+      m.d[di].b.splice(bi, 1);
+      return m;
+    });
+  };
+
+  const handleDeleteDay = (di: number) => {
+    if (!M) return;
+    const prefix = `${S.user}:${M.id}:`;
+    const totalDays = M.d.length;
+    for (let i = di; i < totalDays - 1; i++) {
+      const nextArr = blockKeysRef.current[prefix + (i + 1)];
+      if (nextArr) blockKeysRef.current[prefix + i] = nextArr;
+      else delete blockKeysRef.current[prefix + i];
+    }
+    delete blockKeysRef.current[prefix + (totalDays - 1)];
+    updateMonth((m) => {
+      m.d.splice(di, 1);
+      return m;
+    });
+  };
+
+  const handleCopyDay = (di: number) => {
+    if (!M) return;
+    const d = M.d[di];
+    if (!d) return;
+    haptic('light');
+    setCopiedDay({
+      fromMonthId: M.id,
+      fromMonthName: M.n,
+      day: structuredClone(d),
+      annexes: collectAnnexesForDay(S.annex, M.id, d),
+    });
+  };
+
+  const handlePasteDay = () => {
+    if (!M || !copiedDay) return;
+    haptic('success');
+    const clonedDay = structuredClone(copiedDay.day);
+    const allBlank = M.d.length > 0 && M.d.every(isDayBlankPlaceholder);
+    if (allBlank) {
+      clearMonthBlockKeys(S.user, M.id);
+    }
+    onUpdateState((prev) => {
+      const list = [...(prev.plans[prev.user] || [])];
+      const idx = list[prev.pm] ? prev.pm : 0;
+      const target = list[idx];
+      if (!target) return prev;
+      const copyM = structuredClone(target);
+      if (copyM.d.length > 0 && copyM.d.every(isDayBlankPlaceholder)) {
+        copyM.d = [clonedDay];
+      } else {
+        copyM.d.push(clonedDay);
+      }
+      list[idx] = copyM;
+      return {
+        ...prev,
+        plans: { ...prev.plans, [prev.user]: list },
+        annex: mergeClonedAnnexes(prev.annex, copiedDay.annexes, target.id),
+        msg: `✓ Día "${clonedDay.n}" pegado en ${target.n}`,
+      };
+    });
+  };
+
+  const handleCopyBlock = (di: number, bi: number) => {
+    if (!M) return;
+    const d = M.d[di];
+    const b = d?.b[bi];
+    if (!d || !b) return;
+    haptic('light');
+    setCopiedBlock({
+      fromLabel: `${M.n} · ${d.n} · ${b[0] || 'Bloque'}`,
+      block: structuredClone(b),
+      annexes: collectAnnexesForBlock(S.annex, M.id, b),
+    });
+  };
+
+  const handlePasteBlockIntoDay = (di: number) => {
+    if (!M || !copiedBlock) return;
+    haptic('success');
+    const clonedBlock = structuredClone(copiedBlock.block);
+    onUpdateState((prev) => {
+      const list = [...(prev.plans[prev.user] || [])];
+      const idx = list[prev.pm] ? prev.pm : 0;
+      const target = list[idx];
+      if (!target || !target.d[di]) return prev;
+      const copyM = structuredClone(target);
+      copyM.d[di].b.push(clonedBlock);
+      list[idx] = copyM;
+      return {
+        ...prev,
+        plans: { ...prev.plans, [prev.user]: list },
+        annex: mergeClonedAnnexes(prev.annex, copiedBlock.annexes, target.id),
+        msg: `✓ Bloque "${clonedBlock[0] || 'Bloque'}" pegado en ${copyM.d[di].n}`,
+      };
+    });
+  };
+
+  const handleDuplicateCurrentMonth = () => {
+    if (!M) return;
+    haptic('success');
+    onUpdateState((prev) => {
+      const cur = prev.plans[prev.user] || [];
+      const existingNames = new Set(cur.map((x) => nz(x.n)));
+      let num = cur.length + 1;
+      while (existingNames.has(nz(`Mes ${num}`))) {
+        num += 1;
+      }
+      const nextName = `Mes ${num}`;
+      const newId = uid();
+      const copy: MonthPlan = {
+        ...structuredClone(M),
+        id: newId,
+        n: nextName,
+      };
+      const monthAnnexes = prev.annex.filter((a) => a.m === M.id);
+      return {
+        ...prev,
+        plans: { ...prev.plans, [prev.user]: [...cur, copy] },
+        annex: mergeClonedAnnexes(prev.annex, monthAnnexes, newId),
+        pm: cur.length,
+        msg: `✓ Mes duplicado como "${nextName}"`,
+      };
+    });
+  };
+
+  const handleImportFromOtherMonth = (encoded: string) => {
+    if (!M || !encoded) return;
+    if (encoded.startsWith('month:')) {
+      const sourceIdx = Number(encoded.slice(6));
+      const src = pl[sourceIdx];
+      if (!src) return;
+      haptic('success');
+      const replacingPlaceholders = M.d.length > 0 && M.d.every(isDayBlankPlaceholder);
+      if (replacingPlaceholders) {
+        clearMonthBlockKeys(S.user, M.id);
+      }
+      onUpdateState((prev) => {
+        const list = [...(prev.plans[prev.user] || [])];
+        const idx = list[prev.pm] ? prev.pm : 0;
+        const target = list[idx];
+        const source = list[sourceIdx];
+        if (!target || !source) return prev;
+        const copyM = structuredClone(target);
+        const clonedDays = structuredClone(source.d);
+        if (copyM.d.length > 0 && copyM.d.every(isDayBlankPlaceholder)) {
+          copyM.d = clonedDays;
+        } else {
+          copyM.d.push(...clonedDays);
+        }
+        if (!copyM.f && source.f) {
+          copyM.f = source.f;
+        }
+        list[idx] = copyM;
+        const srcAnnexes = prev.annex.filter((a) => a.m === source.id);
+        return {
+          ...prev,
+          plans: { ...prev.plans, [prev.user]: list },
+          annex: mergeClonedAnnexes(prev.annex, srcAnnexes, target.id),
+          msg: `✓ Se copiaron ${clonedDays.length} días de ${source.n} a ${target.n}`,
+        };
+      });
+      return;
+    }
+
+    if (encoded.startsWith('day:')) {
+      const parts = encoded.slice(4).split(':');
+      const sourceIdx = Number(parts[0]);
+      const dayIdx = Number(parts[1]);
+      const srcMonth = pl[sourceIdx];
+      const srcDay = srcMonth?.d[dayIdx];
+      if (!srcMonth || !srcDay) return;
+      haptic('success');
+      const replacingPlaceholders = M.d.length > 0 && M.d.every(isDayBlankPlaceholder);
+      if (replacingPlaceholders) {
+        clearMonthBlockKeys(S.user, M.id);
+      }
+      onUpdateState((prev) => {
+        const list = [...(prev.plans[prev.user] || [])];
+        const idx = list[prev.pm] ? prev.pm : 0;
+        const target = list[idx];
+        const source = list[sourceIdx];
+        const day = source?.d[dayIdx];
+        if (!target || !source || !day) return prev;
+        const copyM = structuredClone(target);
+        const clonedDay = structuredClone(day);
+        if (copyM.d.length > 0 && copyM.d.every(isDayBlankPlaceholder)) {
+          copyM.d = [clonedDay];
+        } else {
+          copyM.d.push(clonedDay);
+        }
+        list[idx] = copyM;
+        const dayAnnexes = collectAnnexesForDay(prev.annex, source.id, day);
+        return {
+          ...prev,
+          plans: { ...prev.plans, [prev.user]: list },
+          annex: mergeClonedAnnexes(prev.annex, dayAnnexes, target.id),
+          msg: `✓ "${day.n}" copiado desde ${source.n} a ${target.n}`,
+        };
+      });
+    }
+  };
+
   // Orphaned annexes in current month
   const orphanedAnnexes = (() => {
     if (!M) return [];
@@ -335,6 +1237,10 @@ export function PlanView({
     );
     return out;
   })();
+
+  const otherMonths = pl
+    .map((m, idx) => ({ m, idx }))
+    .filter(({ idx }) => idx !== S.pm);
 
   return (
     <div className="space-y-4">
@@ -514,35 +1420,84 @@ export function PlanView({
                 >
                   Aplicar al calendario
                 </button>
-
-                <select
-                  className="tf-input px-2.5 py-2 text-xs"
-                  value=""
-                  onChange={(e) => {
-                    const targetUser = e.target.value;
-                    if (!targetUser) return;
-                    onUpdateState((prev) => {
-                      const copy = structuredClone(M);
-                      copy.id = uid();
-                      const list = [...(prev.plans[targetUser] || []), copy];
-                      return {
-                        ...prev,
-                        plans: { ...prev.plans, [targetUser]: list },
-                        msg: '✓ Mes copiado a ' + targetUser,
-                      };
-                    });
-                  }}
-                >
-                  <option value="">Copiar mes a…</option>
-                  {S.users
-                    .filter((u) => u !== S.user)
-                    .map((u) => (
-                      <option key={u} value={u}>
-                        {u}
-                      </option>
-                    ))}
-                </select>
               </div>
+
+              {/* Month-to-month & cross-athlete copy tools */}
+              <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-[var(--line)]/50">
+                <button
+                  type="button"
+                  onClick={handleDuplicateCurrentMonth}
+                  className="min-h-[36px] px-3 rounded-xl border border-[var(--line)] bg-[var(--surface-2)] text-xs font-semibold text-[var(--tx)] hover:border-[var(--ac2)]/50 inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Copy className="w-3.5 h-3.5 text-[var(--ac2)]" />
+                  <span>Duplicar mes</span>
+                </button>
+
+                {otherMonths.length > 0 && (
+                  <select
+                    className="tf-input px-2.5 py-2 text-xs min-h-[36px]"
+                    value=""
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (val) handleImportFromOtherMonth(val);
+                    }}
+                  >
+                    <option value="">Traer de otro mes…</option>
+                    <optgroup label="Copiar mes completo aquí">
+                      {otherMonths.map(({ m, idx }) => (
+                        <option key={`m:${idx}`} value={`month:${idx}`}>
+                          Todo {m.n}
+                          {m.f ? ` · ${m.f}` : ''} ({m.d.length} días)
+                        </option>
+                      ))}
+                    </optgroup>
+                    <optgroup label="Copiar un día específico aquí">
+                      {otherMonths.flatMap(({ m, idx }) =>
+                        m.d.map((dayItem, dIdx) => (
+                          <option key={`d:${idx}:${dIdx}`} value={`day:${idx}:${dIdx}`}>
+                            {m.n} · {dayItem.n}
+                            {dayItem.t ? ` — ${dayItem.t}` : ''}
+                          </option>
+                        ))
+                      )}
+                    </optgroup>
+                  </select>
+                )}
+
+                {S.users.filter((u) => u !== S.user).length > 0 && (
+                  <select
+                    className="tf-input px-2.5 py-2 text-xs min-h-[36px]"
+                    value=""
+                    onChange={(e) => {
+                      const targetUser = e.target.value;
+                      if (!targetUser) return;
+                      onUpdateState((prev) => {
+                        const copy = structuredClone(M);
+                        const newId = uid();
+                        copy.id = newId;
+                        const list = [...(prev.plans[targetUser] || []), copy];
+                        const monthAnnexes = prev.annex.filter((a) => a.m === M.id);
+                        return {
+                          ...prev,
+                          plans: { ...prev.plans, [targetUser]: list },
+                          annex: mergeClonedAnnexes(prev.annex, monthAnnexes, newId),
+                          msg: '✓ Mes copiado a ' + targetUser,
+                        };
+                      });
+                    }}
+                  >
+                    <option value="">Copiar mes a atleta…</option>
+                    {S.users
+                      .filter((u) => u !== S.user)
+                      .map((u) => (
+                        <option key={u} value={u}>
+                          {u}
+                        </option>
+                      ))}
+                  </select>
+                )}
+              </div>
+
               {S.msg && <p className="text-xs text-[var(--ok)]">{S.msg}</p>}
             </div>
 
@@ -557,7 +1512,7 @@ export function PlanView({
               <div className="flex flex-wrap gap-2">
                 <select
                   className="tf-input flex-1 min-w-[140px] px-3 py-2 text-sm"
-                  value={singleDayIdx}
+                  value={singleDayIdx >= M.d.length ? (M.d.length > 0 ? 0 : -1) : singleDayIdx}
                   onChange={(e) => setSingleDayIdx(+e.target.value)}
                 >
                   {M.d.map((d, i) => (
@@ -578,7 +1533,9 @@ export function PlanView({
                   type="button"
                   onClick={() => {
                     if (!singleDayDate) return;
-                    const dd = singleDayIdx >= 0 ? M.d[singleDayIdx] : null;
+                    const clampedIdx =
+                      singleDayIdx >= M.d.length ? (M.d.length > 0 ? 0 : -1) : singleDayIdx;
+                    const dd = clampedIdx >= 0 ? M.d[clampedIdx] : null;
                     const nm = dd
                       ? `${M.n} · ${dd.n}${dd.t ? ' · ' + dd.t : ''}`
                       : 'Sesión extra';
@@ -621,634 +1578,253 @@ export function PlanView({
             </div>
           </div>
 
-          {/* Day Cards */}
-          {M.d.map((d, di) => (
-            <div key={di} className="tf-card p-4 space-y-3">
-              <div className="flex items-center gap-2">
-                <input
-                  type="text"
-                  className="tf-input w-24 px-3 py-2 text-sm font-semibold"
-                  value={d.n}
-                  onChange={(e) =>
-                    updateMonth((m) => {
-                      m.d[di].n = e.target.value;
-                      return m;
-                    })
-                  }
-                />
-                <input
-                  type="text"
-                  className="tf-input flex-1 min-w-0 px-3 py-2 text-sm"
-                  placeholder="Enfoque del día"
-                  value={d.t}
-                  onChange={(e) =>
-                    updateMonth((m) => {
-                      m.d[di].t = e.target.value;
-                      return m;
-                    })
-                  }
-                />
-                <select
-                  className="tf-input px-2.5 py-2 text-sm"
-                  value={d.wd}
-                  onChange={(e) =>
-                    updateMonth((m) => {
-                      m.d[di].wd = +e.target.value;
-                      return m;
-                    })
-                  }
-                >
-                  {[1, 2, 3, 4, 5, 6, 0].map((w) => (
-                    <option key={w} value={w}>
-                      {WD[w]}
-                    </option>
-                  ))}
-                </select>
-                <button
-                  type="button"
-                  onClick={() => {
-                    haptic('light');
-                    updateMonth((m) => {
-                      m.d.splice(di, 1);
-                      return m;
-                    });
-                  }}
-                  aria-label="Eliminar día"
-                  className="p-2 text-[var(--danger)] cursor-pointer"
-                >
-                  <Trash2 className="w-4 h-4" />
-                </button>
-              </div>
-
-              <input
-                type="text"
-                className="tf-input w-full px-3 py-2 text-xs"
-                placeholder="Nota del día (movilidad, descansos…)"
-                value={d.note || ''}
-                onChange={(e) =>
-                  updateMonth((m) => {
-                    m.d[di].note = e.target.value;
-                    return m;
-                  })
-                }
-              />
-
-              {/* Blocks */}
-              {d.b.map((b, bi) => {
-                const isCirc = !!(b[2] && b[2].c);
-                return (
-                  <div
-                    key={bi}
-                    className={`pt-3 border-t border-[var(--line)]/60 space-y-2.5 ${
-                      isCirc ? 'pl-3 rounded-lg bg-[var(--ac)]/5 p-3' : ''
-                    }`}
-                  >
-                    <div className="flex items-center gap-2 min-w-0">
-                      <input
-                        type="text"
-                        className="tf-input flex-1 min-w-0 w-full px-3 py-1.5 text-sm font-semibold text-[var(--ac2)]"
-                        value={b[0]}
-                        onChange={(e) =>
-                          updateMonth((m) => {
-                            m.d[di].b[bi][0] = e.target.value;
-                            return m;
-                          })
-                        }
-                      />
-                      <button
-                        type="button"
-                        onClick={() => {
-                          haptic('light');
-                          updateMonth((m) => {
-                            const blk = m.d[di].b[bi];
-                            if (blk[2] && blk[2].c) blk[2].c = 0;
-                            else {
-                              blk[2] = {
-                                r: 3,
-                                rest: '90s',
-                                iw: 40,
-                                it: 10,
-                                ip: 10,
-                                ...(blk[2] || {}),
-                                c: 1,
-                                iv: true,
-                              };
-                            }
-                            return m;
-                          });
-                        }}
-                        className={`min-h-[34px] px-3 rounded-lg text-xs font-medium border cursor-pointer shrink-0 ${
-                          isCirc
-                            ? 'bg-[var(--ac)] border-[var(--ac)] text-white'
-                            : 'bg-[var(--surface-2)] border-[var(--line)] text-[var(--tx)]'
-                        }`}
-                      >
-                        Circuito
-                      </button>
-                      {!b[1].length && bi > 1 && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            updateMonth((m) => {
-                              m.d[di].b.splice(bi, 1);
-                              return m;
-                            })
-                          }
-                          className="p-1.5 text-[var(--danger)] cursor-pointer"
-                        >
-                          ✕
-                        </button>
-                      )}
-                    </div>
-
-                    {isCirc && (
-                      <div className="space-y-2">
-                        <div className="flex flex-wrap items-center gap-3">
-                          <label className="text-xs text-[var(--mut)] flex items-center gap-1.5">
-                            Rondas
-                            <input
-                              type="text"
-                              inputMode="numeric"
-                              className="tf-input w-16 px-2 py-1 text-center text-sm"
-                              value={b[2]?.r ?? 3}
-                              onChange={(e) =>
-                                updateMonth((m) => {
-                                  const cfg = (m.d[di].b[bi][2] = m.d[di].b[bi][2] || {
-                                    c: 1,
-                                    r: 3,
-                                    rest: '90s',
-                                  });
-                                  cfg.r = e.target.value;
-                                  return m;
-                                })
-                              }
-                            />
-                          </label>
-                          <label className="text-xs text-[var(--mut)] flex items-center gap-1.5">
-                            Desc. entre rondas
-                            <input
-                              type="text"
-                              className="tf-input w-24 px-2 py-1 text-center text-sm"
-                              value={b[2]?.rest ?? ''}
-                              onChange={(e) =>
-                                updateMonth((m) => {
-                                  const cfg = (m.d[di].b[bi][2] = m.d[di].b[bi][2] || {
-                                    c: 1,
-                                    r: 3,
-                                    rest: '90s',
-                                  });
-                                  cfg.rest = e.target.value;
-                                  return m;
-                                })
-                              }
-                            />
-                          </label>
-                          <span className="min-h-[30px] px-2.5 rounded-lg text-[11px] font-semibold bg-[var(--ac)]/20 border border-[var(--ac2)]/35 text-[var(--ac2)] inline-flex items-center gap-1.5">
-                            <Timer className="w-3.5 h-3.5" />
-                            <span>Vinculado automáticamente a intervalos</span>
-                          </span>
-                        </div>
-
-                        <div className="rounded-xl border border-[var(--ac)]/25 bg-[var(--surface-2)]/70 p-2.5 space-y-2">
-                          <div className="grid grid-cols-3 gap-2 min-w-0">
-                            <label className="text-[11px] text-[var(--mut)] min-w-0">
-                              Prep (s)
-                              <input
-                                type="number"
-                                min={0}
-                                max={120}
-                                inputMode="numeric"
-                                className="tf-input w-full min-w-0 mt-1 px-2 py-1 text-center text-xs font-semibold tabular-nums"
-                                value={b[2]?.ip ?? 10}
-                                onChange={(e) =>
-                                  updateMonth((m) => {
-                                    const cfg = (m.d[di].b[bi][2] = m.d[di].b[bi][2] || {
-                                      c: 1,
-                                      r: 3,
-                                      rest: '90s',
-                                      iv: true,
-                                    });
-                                    cfg.iv = true;
-                                    cfg.ip = Math.max(0, Math.min(120, parseInt(e.target.value) || 0));
-                                    return m;
-                                  })
-                                }
-                              />
-                            </label>
-                            <label className="text-[11px] text-[var(--mut)] min-w-0">
-                              Estación (s)
-                              <input
-                                type="number"
-                                min={5}
-                                max={3600}
-                                inputMode="numeric"
-                                className="tf-input w-full min-w-0 mt-1 px-2 py-1 text-center text-xs font-semibold tabular-nums"
-                                value={b[2]?.iw ?? 40}
-                                onChange={(e) =>
-                                  updateMonth((m) => {
-                                    const cfg = (m.d[di].b[bi][2] = m.d[di].b[bi][2] || {
-                                      c: 1,
-                                      r: 3,
-                                      rest: '90s',
-                                      iv: true,
-                                    });
-                                    cfg.iv = true;
-                                    cfg.iw = Math.max(5, Math.min(3600, parseInt(e.target.value) || 5));
-                                    return m;
-                                  })
-                                }
-                              />
-                            </label>
-                            <label className="text-[11px] text-[var(--mut)] min-w-0">
-                              Cambio (s)
-                              <input
-                                type="number"
-                                min={0}
-                                max={300}
-                                inputMode="numeric"
-                                className="tf-input w-full min-w-0 mt-1 px-2 py-1 text-center text-xs font-semibold tabular-nums"
-                                value={b[2]?.it ?? 10}
-                                onChange={(e) =>
-                                  updateMonth((m) => {
-                                    const cfg = (m.d[di].b[bi][2] = m.d[di].b[bi][2] || {
-                                      c: 1,
-                                      r: 3,
-                                      rest: '90s',
-                                      iv: true,
-                                    });
-                                    cfg.iv = true;
-                                    cfg.it = Math.max(0, Math.min(300, parseInt(e.target.value) || 0));
-                                    return m;
-                                  })
-                                }
-                              />
-                            </label>
-                          </div>
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-[10.5px] text-[var(--mut)]">
-                              Ejercicios «por tiempo» usan su duración propia en Intervalos.
-                            </span>
-                            {b[1].length > 0 && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  unlockAudio();
-                                  haptic('medium');
-                                  const cfg = b[2];
-                                  onStartCircuitIntervals({
-                                    id: `plan:${M.id || 'm'}:${di}:${bi}`,
-                                    title: `${M.n} · ${d.n} · ${b[0]}`,
-                                    rounds: Math.max(1, parseInt(String(cfg?.r)) || 3),
-                                    roundRestSec: pRest(cfg?.rest),
-                                    workSec: cfg?.iw && cfg.iw > 0 ? cfg.iw : 40,
-                                    transSec: cfg?.it !== undefined ? cfg.it : 10,
-                                    prepSec: cfg?.ip !== undefined ? cfg.ip : 10,
-                                    exercises: b[1].map((ex) => ({
-                                      name: ex.n,
-                                      workSec: ex.mt === 'time' ? secs(ex.r) || undefined : undefined,
-                                    })),
-                                  });
-                                }}
-                                className="tf-btn-pri px-2.5 py-1 rounded-lg text-[11px] font-semibold inline-flex items-center gap-1 shrink-0 cursor-pointer"
-                              >
-                                <Play className="w-3 h-3" /> Probar
-                              </button>
-                            )}
-                          </div>
-                        </div>
-
-                        <p className="text-[11px] text-[var(--mut)]">
-                          Estaciones: los ejercicios de este bloque se hacen seguidos, una ronda tras otra.
-                        </p>
-                      </div>
-                    )}
-
-                    {/* Exercises in Block */}
-                    <div className="divide-y divide-[var(--line)]/50">
-                      {b[1].map((x, xi) => {
-                        const key = `${di},${bi},${xi}`;
-                        const exAnnexes = S.annex.filter(
-                          (a) => a.m === M.id && nz(a.name) === nz(x.n)
-                        );
-                        const updateEx = (patch: Partial<PlanExercise>) => {
-                          updateMonth((m) => {
-                            Object.assign(m.d[di].b[bi][1][xi], patch);
-                            return m;
-                          });
-                        };
-
-                        return (
-                          <div key={xi} className="py-3 space-y-2">
-                            <div className="flex items-center gap-2">
-                              <input
-                                type="text"
-                                className="tf-input flex-1 px-3 py-2 text-sm font-semibold"
-                                value={x.n}
-                                onChange={(e) => {
-                                  const oldName = nz(x.n);
-                                  const nextName = e.target.value;
-                                  onUpdateState((prev) => {
-                                    const list = [...(prev.plans[prev.user] || [])];
-                                    const mCopy = structuredClone(list[prev.pm]);
-                                    mCopy.d[di].b[bi][1][xi].n = nextName;
-                                    list[prev.pm] = mCopy;
-                                    const nextAnnex = prev.annex.map((a) =>
-                                      a.m === M.id && nz(a.name) === oldName
-                                        ? { ...a, name: nextName }
-                                        : a
-                                    );
-                                    return {
-                                      ...prev,
-                                      plans: { ...prev.plans, [prev.user]: list },
-                                      annex: nextAnnex,
-                                    };
-                                  });
-                                }}
-                              />
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  updateMonth((m) => {
-                                    m.d[di].b[bi][1].splice(xi, 1);
-                                    return m;
-                                  })
-                                }
-                                aria-label="Eliminar ejercicio"
-                                className="p-2 text-[var(--danger)] cursor-pointer"
-                              >
-                                ✕
-                              </button>
-                            </div>
-
-                            <div
-                              className={`grid gap-2 ${
-                                isCirc ? 'grid-cols-2' : 'grid-cols-2 sm:grid-cols-4'
-                              }`}
-                            >
-                              {!isCirc && (
-                                <label className="text-[11px] text-[var(--mut)]">
-                                  Series
-                                  <input
-                                    type="text"
-                                    className="tf-input w-full mt-1 px-2 py-2 text-center text-sm tabular-nums"
-                                    value={x.s ?? ''}
-                                    onChange={(e) => updateEx({ s: e.target.value })}
-                                  />
-                                </label>
-                              )}
-                              <label className="text-[11px] text-[var(--mut)]">
-                                {isCirc
-                                  ? x.mt === 'time'
-                                    ? 'Tiempo'
-                                    : 'Reps'
-                                  : x.mt === 'time'
-                                  ? 'Tiempo (mm:ss)'
-                                  : 'Reps'}
-                                <input
-                                  type="text"
-                                  className="tf-input w-full mt-1 px-2 py-2 text-center text-sm tabular-nums"
-                                  value={x.r ?? ''}
-                                  onChange={(e) => updateEx({ r: e.target.value })}
-                                />
-                              </label>
-                              <label className="text-[11px] text-[var(--mut)]">
-                                {x.bw ? 'Lastre (+kg)' : 'Kg'}
-                                <input
-                                  type="text"
-                                  className="tf-input w-full mt-1 px-2 py-2 text-center text-sm tabular-nums"
-                                  value={x.kg ?? ''}
-                                  onChange={(e) => updateEx({ kg: e.target.value })}
-                                />
-                              </label>
-                              {!isCirc && (
-                                <label className="text-[11px] text-[var(--mut)]">
-                                  Desc.
-                                  <input
-                                    type="text"
-                                    className="tf-input w-full mt-1 px-2 py-2 text-center text-sm tabular-nums"
-                                    value={x.rest ?? ''}
-                                    onChange={(e) => updateEx({ rest: e.target.value })}
-                                  />
-                                </label>
-                              )}
-                            </div>
-
-                            <div className="flex flex-wrap gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => updateEx({ mt: '' })}
-                                className={`min-h-[34px] px-3 rounded-lg text-xs font-medium border cursor-pointer ${
-                                  x.mt !== 'time'
-                                    ? 'bg-[var(--ac)] border-[var(--ac)] text-white'
-                                    : 'bg-[var(--surface-2)] border-[var(--line)]'
-                                }`}
-                              >
-                                Reps
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => updateEx({ mt: 'time' })}
-                                className={`min-h-[34px] px-3 rounded-lg text-xs font-medium border cursor-pointer ${
-                                  x.mt === 'time'
-                                    ? 'bg-[var(--ac)] border-[var(--ac)] text-white'
-                                    : 'bg-[var(--surface-2)] border-[var(--line)]'
-                                }`}
-                              >
-                                Tiempo
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => updateEx({ bw: x.bw ? '' : '1' })}
-                                className={`min-h-[34px] px-3 rounded-lg text-xs font-medium border cursor-pointer ${
-                                  x.bw
-                                    ? 'bg-[var(--ac)] border-[var(--ac)] text-white'
-                                    : 'bg-[var(--surface-2)] border-[var(--line)]'
-                                }`}
-                              >
-                                {x.bw ? '✓ ' : ''}Usar mi peso corporal
-                              </button>
-                            </div>
-
-                            <input
-                              type="text"
-                              className="tf-input w-full px-3 py-2 text-xs"
-                              placeholder="Comentarios y observaciones del ejercicio"
-                              value={x.o || ''}
-                              onChange={(e) => updateEx({ o: e.target.value })}
-                            />
-
-                            {/* Annexes Section */}
-                            <div className="pt-1 space-y-2">
-                              <span className="block text-[11px] text-[var(--mut)]">
-                                Anexo de {M.n}
-                              </span>
-                              {exAnnexes.map((a) => (
-                                <div key={a.id} className="flex items-center gap-2">
-                                  {a.kind === 'img' ? (
-                                    <img
-                                      src={a.src}
-                                      alt={a.name}
-                                      className="h-14 rounded-lg border border-[var(--line)]"
-                                    />
-                                  ) : (
-                                    <a
-                                      href={a.src}
-                                      target="_blank"
-                                      rel="noopener noreferrer"
-                                      className="flex-1 min-w-0 text-xs text-[var(--ac2)] break-all hover:underline"
-                                    >
-                                      ▶ {a.src}
-                                    </a>
-                                  )}
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      if (onDeleteAnnex) {
-                                        onDeleteAnnex(a.id);
-                                      } else {
-                                        onUpdateState((prev) => ({
-                                          ...prev,
-                                          annex: prev.annex.filter((it) => it.id !== a.id),
-                                        }));
-                                      }
-                                    }}
-                                    className="p-1.5 text-[var(--danger)] cursor-pointer"
-                                  >
-                                    ✕
-                                  </button>
-                                </div>
-                              ))}
-                              <div className="flex gap-2">
-                                <input
-                                  type="url"
-                                  className="tf-input flex-1 px-3 py-1.5 text-xs"
-                                  placeholder="Link de video (YouTube, Instagram…)"
-                                  value={videoDrafts[key] || ''}
-                                  onChange={(e) =>
-                                    setVideoDrafts((prev) => ({
-                                      ...prev,
-                                      [key]: e.target.value,
-                                    }))
-                                  }
-                                />
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    const url = (videoDrafts[key] || '').trim();
-                                    if (!/^https?:\/\//.test(url)) return;
-                                    onUpdateState((prev) => ({
-                                      ...prev,
-                                      annex: [
-                                        ...prev.annex,
-                                        { id: uid(), name: x.n, kind: 'vid', src: url, m: M.id },
-                                      ],
-                                    }));
-                                    setVideoDrafts((prev) => ({ ...prev, [key]: '' }));
-                                  }}
-                                  className="tf-btn-pri px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"
-                                >
-                                  Agregar
-                                </button>
-                              </div>
-                              <label className="inline-flex items-center gap-1.5 min-h-[34px] px-3 rounded-lg border border-[var(--line)] bg-[var(--surface-2)] text-xs font-medium cursor-pointer">
-                                Subir imagen
-                                <input
-                                  type="file"
-                                  accept="image/*"
-                                  hidden
-                                  onChange={(e) => {
-                                    const f = e.target.files?.[0];
-                                    if (f) handleImageUpload(di, bi, xi, f);
-                                  }}
-                                />
-                              </label>
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-
+          {/* Clipboard Banner for Copied Day / Block */}
+          {(copiedDay || copiedBlock) && (
+            <div className="tf-card p-3 border-[var(--ac2)]/40 bg-[var(--ac)]/10 flex flex-wrap items-center justify-between gap-2">
+              {copiedDay && (
+                <div className="flex flex-wrap items-center gap-2 flex-1 min-w-0">
+                  <span className="text-xs text-[var(--tx)] truncate">
+                    Día copiado:{' '}
+                    <b>
+                      {copiedDay.day.n}
+                      {copiedDay.day.t ? ` · ${copiedDay.day.t}` : ''}
+                    </b>{' '}
+                    <span className="text-[var(--mut)]">({copiedDay.fromMonthName})</span>
+                  </span>
+                  <div className="flex items-center gap-1.5 shrink-0">
                     <button
                       type="button"
-                      onClick={() => {
-                        haptic('light');
-                        updateMonth((m) => {
-                          m.d[di].b[bi][1].push({
-                            n: 'Nuevo ejercicio',
-                            s: 3,
-                            r: 8,
-                            kg: '',
-                            rest: '2min',
-                            o: '',
-                            l: '',
-                          });
-                          return m;
-                        });
-                      }}
-                      className="w-full min-h-[40px] rounded-xl border border-dashed border-[var(--line)] text-xs text-[var(--mut)] hover:text-[var(--tx)] cursor-pointer"
+                      onClick={handlePasteDay}
+                      className="tf-btn-pri min-h-[34px] px-3 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                     >
-                      + Ejercicio
+                      <ClipboardPaste className="w-3.5 h-3.5" />
+                      <span>Pegar día en {M.n}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCopiedDay(null)}
+                      aria-label="Limpiar día copiado"
+                      className="min-h-[34px] px-2 rounded-lg text-xs text-[var(--mut)] hover:text-[var(--tx)] cursor-pointer"
+                    >
+                      ✕
                     </button>
                   </div>
-                );
-              })}
-
-              <div className="flex gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() =>
-                    updateMonth((m) => {
-                      m.d[di].b.push(['Bloque', []] as Block);
-                      return m;
-                    })
-                  }
-                  className="min-h-[38px] px-3.5 rounded-xl border border-dashed border-[var(--line)] text-xs text-[var(--mut)] hover:text-[var(--tx)] cursor-pointer"
-                >
-                  + Bloque
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    updateMonth((m) => {
-                      m.d[di].b.push([
-                        'Circuito',
-                        [],
-                        { c: 1, r: 3, rest: '90s', iv: true, iw: 40, it: 10, ip: 10 },
-                      ] as Block);
-                      return m;
-                    })
-                  }
-                  className="min-h-[38px] px-3.5 rounded-xl border border-dashed border-[var(--line)] text-xs text-[var(--mut)] hover:text-[var(--tx)] cursor-pointer"
-                >
-                  + Circuito
-                </button>
-              </div>
+                </div>
+              )}
+              {copiedBlock && (
+                <div className="flex items-center gap-2 text-xs text-[var(--mut)]">
+                  <span className="truncate">
+                    Bloque copiado: <b className="text-[var(--ac2)]">{copiedBlock.block[0] || 'Bloque'}</b>{' '}
+                    ({copiedBlock.fromLabel}) · usa «+ Pegar bloque» en cualquier día
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setCopiedBlock(null)}
+                    aria-label="Limpiar bloque copiado"
+                    className="px-1.5 text-xs text-[var(--mut)] hover:text-[var(--tx)] cursor-pointer"
+                  >
+                    ✕
+                  </button>
+                </div>
+              )}
             </div>
-          ))}
+          )}
 
-          <button
-            type="button"
-            onClick={() => {
-              haptic('light');
-              updateMonth((m) => {
-                const i = m.d.length + 1;
-                m.d.push({
-                  n: 'Día ' + i,
-                  wd: [2, 4, 5, 6, 0, 1, 3][(i - 1) % 7],
-                  t: '',
-                  note: '',
-                  b: [
-                    ['Calentamiento', []],
-                    ['Principal', []],
-                  ],
+          {/* Day Cards */}
+          {M.d.map((d, di) => {
+            const dayKey = getDayKey(S.user, M.id, di);
+            const blockKeys = getBlockKeys(dayKey, d.b.length);
+            return (
+              <div key={di} className="tf-card p-4 space-y-3">
+                <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
+                  <input
+                    type="text"
+                    className="tf-input w-20 sm:w-24 px-2.5 sm:px-3 py-2 text-sm font-semibold shrink-0"
+                    value={d.n}
+                    onChange={(e) =>
+                      updateMonth((m) => {
+                        m.d[di].n = e.target.value;
+                        return m;
+                      })
+                    }
+                  />
+                  <input
+                    type="text"
+                    className="tf-input flex-1 min-w-0 px-2.5 sm:px-3 py-2 text-sm"
+                    placeholder="Enfoque del día"
+                    value={d.t}
+                    onChange={(e) =>
+                      updateMonth((m) => {
+                        m.d[di].t = e.target.value;
+                        return m;
+                      })
+                    }
+                  />
+                  <select
+                    className="tf-input px-2 py-2 text-sm shrink-0"
+                    value={d.wd}
+                    onChange={(e) =>
+                      updateMonth((m) => {
+                        m.d[di].wd = +e.target.value;
+                        return m;
+                      })
+                    }
+                  >
+                    {[1, 2, 3, 4, 5, 6, 0].map((w) => (
+                      <option key={w} value={w}>
+                        {WD[w]}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => handleCopyDay(di)}
+                    aria-label="Copiar día"
+                    title="Copiar día para pegarlo en otro mes"
+                    className="min-h-[38px] px-2.5 rounded-xl border border-[var(--line)] bg-[var(--surface-2)] text-xs font-medium text-[var(--tx)] hover:border-[var(--ac2)]/50 inline-flex items-center gap-1 cursor-pointer shrink-0"
+                  >
+                    <Copy className="w-3.5 h-3.5 text-[var(--ac2)]" />
+                    <span className="hidden sm:inline">Copiar</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      haptic('light');
+                      handleDeleteDay(di);
+                    }}
+                    aria-label="Eliminar día"
+                    className="p-2 text-[var(--danger)] cursor-pointer shrink-0"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <input
+                  type="text"
+                  className="tf-input w-full px-3 py-2 text-xs"
+                  placeholder="Nota del día (movilidad, descansos…)"
+                  value={d.note || ''}
+                  onChange={(e) =>
+                    updateMonth((m) => {
+                      m.d[di].note = e.target.value;
+                      return m;
+                    })
+                  }
+                />
+
+                {/* Reorderable Blocks */}
+                <Reorder.Group
+                  axis="y"
+                  values={blockKeys}
+                  onReorder={(nextKeys) => handleReorderBlocks(di, nextKeys)}
+                  as="div"
+                  className="space-y-2.5"
+                >
+                  {d.b.map((b, bi) => {
+                    const blockKey = blockKeys[bi] || `${dayKey}:${bi}`;
+                    return (
+                      <PlanBlockItem
+                        key={blockKey}
+                        blockKey={blockKey}
+                        b={b}
+                        bi={bi}
+                        di={di}
+                        blocksCount={d.b.length}
+                        M={M}
+                        S={S}
+                        videoDrafts={videoDrafts}
+                        setVideoDrafts={setVideoDrafts}
+                        onUpdateState={onUpdateState}
+                        updateMonth={updateMonth}
+                        onDeleteBlock={handleDeleteBlock}
+                        onCopyBlock={handleCopyBlock}
+                        onImageUpload={handleImageUpload}
+                        onStartCircuitIntervals={onStartCircuitIntervals}
+                        onDeleteAnnex={onDeleteAnnex}
+                      />
+                    );
+                  })}
+                </Reorder.Group>
+
+                <div className="flex flex-wrap gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateMonth((m) => {
+                        m.d[di].b.push(['Bloque', []] as Block);
+                        return m;
+                      })
+                    }
+                    className="min-h-[38px] px-3.5 rounded-xl border border-dashed border-[var(--line)] text-xs text-[var(--mut)] hover:text-[var(--tx)] cursor-pointer"
+                  >
+                    + Bloque
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateMonth((m) => {
+                        m.d[di].b.push([
+                          'Circuito',
+                          [],
+                          { c: 1, r: 3, rest: '90s', iv: true, iw: 40, it: 10, ip: 10 },
+                        ] as Block);
+                        return m;
+                      })
+                    }
+                    className="min-h-[38px] px-3.5 rounded-xl border border-dashed border-[var(--line)] text-xs text-[var(--mut)] hover:text-[var(--tx)] cursor-pointer"
+                  >
+                    + Circuito
+                  </button>
+                  {copiedBlock && (
+                    <button
+                      type="button"
+                      onClick={() => handlePasteBlockIntoDay(di)}
+                      className="min-h-[38px] px-3.5 rounded-xl border border-[var(--ac2)]/40 bg-[var(--ac)]/15 text-xs font-semibold text-[var(--ac2)] hover:bg-[var(--ac)]/25 inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <ClipboardPaste className="w-3.5 h-3.5" />
+                      <span>Pegar «{copiedBlock.block[0] || 'Bloque'}»</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+
+          <div className="flex flex-col sm:flex-row gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                haptic('light');
+                updateMonth((m) => {
+                  const i = m.d.length + 1;
+                  m.d.push({
+                    n: 'Día ' + i,
+                    wd: [2, 4, 5, 6, 0, 1, 3][(i - 1) % 7],
+                    t: '',
+                    note: '',
+                    b: [
+                      ['Calentamiento', []],
+                      ['Principal', []],
+                    ],
+                  });
+                  return m;
                 });
-                return m;
-              });
-            }}
-            className="w-full min-h-[44px] rounded-xl border border-dashed border-[var(--line)] text-sm text-[var(--mut)] hover:text-[var(--tx)] flex items-center justify-center gap-1.5 cursor-pointer"
-          >
-            <Plus className="w-4 h-4" /> Día de entrenamiento
-          </button>
+              }}
+              className="flex-1 min-h-[44px] rounded-xl border border-dashed border-[var(--line)] text-sm text-[var(--mut)] hover:text-[var(--tx)] flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <Plus className="w-4 h-4" /> Día de entrenamiento
+            </button>
+            {copiedDay && (
+              <button
+                type="button"
+                onClick={handlePasteDay}
+                className="min-h-[44px] px-4 rounded-xl border border-[var(--ac2)]/45 bg-[var(--ac)]/15 text-sm font-semibold text-[var(--ac2)] hover:bg-[var(--ac)]/25 flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <ClipboardPaste className="w-4 h-4" />
+                <span>Pegar {copiedDay.day.n} en {M.n}</span>
+              </button>
+            )}
+          </div>
 
           {/* Orphaned Annexes */}
           {orphanedAnnexes.length > 0 && (
@@ -1312,3 +1888,4 @@ export function PlanView({
     </div>
   );
 }
+

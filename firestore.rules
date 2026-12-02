@@ -29,11 +29,18 @@ service cloud.firestore {
     }
 
     // ---------- Owner & Role Helpers ----------
+    function ownerEmails() {
+      return ['torowkozbeats@gmail.com', 'vicentetorojeldres@gmail.com'];
+    }
     function isOwnerEmail() {
-      return isVerified() && myEmail() in ['vicentetorojeldres@gmail.com', 'torowkozbeats@gmail.com'];
+      return isVerified() && myEmail() in ownerEmails();
+    }
+    function ownerDocExists() {
+      return exists(/databases/$(database)/documents/config/owner);
     }
     function ownerPinned() {
-      return exists(/databases/$(database)/documents/config/owner);
+      return ownerDocExists()
+        && get(/databases/$(database)/documents/config/owner).data.email in ownerEmails();
     }
     function pinnedOwnerUid() {
       return get(/databases/$(database)/documents/config/owner).data.uid;
@@ -171,6 +178,15 @@ service cloud.firestore {
         && (!('createdAt' in d) || d.createdAt is number);
     }
 
+    function isValidOwnerConfig(d) {
+      return d.keys().hasAll(['uid', 'email', 'pinnedAt'])
+        && d.keys().hasOnly(['uid', 'email', 'pinnedAt'])
+        && isValidId(d.uid)
+        && d.uid == request.auth.uid
+        && d.email is string && d.email.size() <= 200 && d.email == myEmail()
+        && d.pinnedAt is number;
+    }
+
     // ---------- Users & Sessions ----------
     match /users/{uid} {
       allow get: if isSignedIn() && isValidId(uid) && (
@@ -276,13 +292,12 @@ service cloud.firestore {
     // ---------- Owner Singleton ----------
     match /config/owner {
       allow get: if isAdmin();
-      allow create: if isVerified() && !ownerPinned()
-        && isOwnerEmail()
-        && incoming().keys().hasAll(['uid', 'email', 'pinnedAt'])
-        && incoming().keys().hasOnly(['uid', 'email', 'pinnedAt'])
-        && incoming().uid == request.auth.uid
-        && incoming().email == myEmail()
-        && incoming().pinnedAt is number;
+      allow create: if isOwnerEmail() && !ownerDocExists()
+        && isValidOwnerConfig(incoming());
+      allow update: if isOwnerEmail()
+        && !(existing().email in ownerEmails())
+        && isValidOwnerConfig(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['uid', 'email', 'pinnedAt']);
     }
   }
 }

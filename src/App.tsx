@@ -1112,7 +1112,10 @@ function MainApp() {
             const ownerRef = doc(db, 'config', 'owner');
             const ownerSnap = await getDoc(ownerRef);
             if (authEpochRef.current !== myEpoch) return;
-            if (!ownerSnap.exists()) {
+            if (
+              !ownerSnap.exists() ||
+              !OWNER_EMAILS.includes(String(ownerSnap.data()?.email || '').toLowerCase())
+            ) {
               await setDoc(ownerRef, {
                 uid: user.uid,
                 email: emailLower,
