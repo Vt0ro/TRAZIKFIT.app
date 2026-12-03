@@ -117,6 +117,299 @@ interface PlanBlockItemProps {
   onDeleteAnnex?: (annexId: string) => void;
 }
 
+interface PlanExerciseItemProps {
+  exKey: string;
+  x: PlanExercise;
+  xi: number;
+  bi: number;
+  di: number;
+  isCirc: boolean;
+  M: MonthPlan;
+  S: AppState;
+  videoDraft: string;
+  onChangeVideoDraft: (val: string) => void;
+  onUpdateState: (updater: (prev: AppState) => AppState) => void;
+  updateMonth: (fn: (m: MonthPlan) => MonthPlan) => void;
+  onDeleteExercise: (xi: number) => void;
+  onImageUpload: (di: number, bi: number, xi: number, file: File) => void;
+  onDeleteAnnex?: (annexId: string) => void;
+}
+
+function PlanExerciseItem({
+  exKey,
+  x,
+  xi,
+  bi,
+  di,
+  isCirc,
+  M,
+  S,
+  videoDraft,
+  onChangeVideoDraft,
+  onUpdateState,
+  updateMonth,
+  onDeleteExercise,
+  onImageUpload,
+  onDeleteAnnex,
+}: PlanExerciseItemProps) {
+  const dragControls = useDragControls();
+  const exAnnexes = S.annex.filter(
+    (a) => a.m === M.id && nz(a.name) === nz(x.n)
+  );
+
+  const updateEx = (patch: Partial<PlanExercise>) => {
+    updateMonth((m) => {
+      Object.assign(m.d[di].b[bi][1][xi], patch);
+      return m;
+    });
+  };
+
+  return (
+    <Reorder.Item
+      value={exKey}
+      dragListener={false}
+      dragControls={dragControls}
+      as="div"
+      layout="position"
+      whileDrag={{
+        scale: 1.015,
+        boxShadow: '0 12px 28px -8px rgba(0, 0, 0, 0.45)',
+        zIndex: 40,
+      }}
+      transition={{ type: 'spring', stiffness: 460, damping: 36 }}
+      className="rounded-xl border border-[var(--line)]/50 bg-[var(--surface)] p-2.5 sm:p-3 space-y-2 relative"
+    >
+      <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
+        <button
+          type="button"
+          onPointerDown={(e) => {
+            e.stopPropagation();
+            haptic('light');
+            dragControls.start(e);
+          }}
+          aria-label="Deslizar ejercicio para cambiar de lugar"
+          title="Mantén y desliza para reordenar ejercicio"
+          className="p-1.5 -ml-1 rounded-lg text-[var(--mut)] hover:text-[var(--ac2)] hover:bg-[var(--surface-2)] touch-none select-none cursor-grab active:cursor-grabbing shrink-0"
+        >
+          <GripVertical className="w-4 h-4" />
+        </button>
+        <input
+          type="text"
+          className="tf-input flex-1 min-w-0 px-3 py-2 text-sm font-semibold"
+          value={x.n}
+          onChange={(e) => {
+            const oldName = nz(x.n);
+            const nextName = e.target.value;
+            onUpdateState((prev) => {
+              const list = [...(prev.plans[prev.user] || [])];
+              const mCopy = structuredClone(list[prev.pm]);
+              mCopy.d[di].b[bi][1][xi].n = nextName;
+              list[prev.pm] = mCopy;
+              const nextAnnex = prev.annex.map((a) =>
+                a.m === M.id && nz(a.name) === oldName
+                  ? { ...a, name: nextName }
+                  : a
+              );
+              return {
+                ...prev,
+                plans: { ...prev.plans, [prev.user]: list },
+                annex: nextAnnex,
+              };
+            });
+          }}
+        />
+        <button
+          type="button"
+          onClick={() => onDeleteExercise(xi)}
+          aria-label="Eliminar ejercicio"
+          className="p-2 text-[var(--danger)] cursor-pointer shrink-0"
+        >
+          ✕
+        </button>
+      </div>
+
+      <div
+        className={`grid gap-2 ${
+          isCirc ? 'grid-cols-2' : 'grid-cols-2 sm:grid-cols-4'
+        }`}
+      >
+        {!isCirc && (
+          <label className="text-[11px] text-[var(--mut)]">
+            Series
+            <input
+              type="text"
+              className="tf-input w-full mt-1 px-2 py-2 text-center text-sm tabular-nums"
+              value={x.s ?? ''}
+              onChange={(e) => updateEx({ s: e.target.value })}
+            />
+          </label>
+        )}
+        <label className="text-[11px] text-[var(--mut)]">
+          {isCirc
+            ? x.mt === 'time'
+              ? 'Tiempo'
+              : 'Reps'
+            : x.mt === 'time'
+            ? 'Tiempo (mm:ss)'
+            : 'Reps'}
+          <input
+            type="text"
+            className="tf-input w-full mt-1 px-2 py-2 text-center text-sm tabular-nums"
+            value={x.r ?? ''}
+            onChange={(e) => updateEx({ r: e.target.value })}
+          />
+        </label>
+        <label className="text-[11px] text-[var(--mut)]">
+          {x.bw ? 'Lastre (+kg)' : 'Kg'}
+          <input
+            type="text"
+            className="tf-input w-full mt-1 px-2 py-2 text-center text-sm tabular-nums"
+            value={x.kg ?? ''}
+            onChange={(e) => updateEx({ kg: e.target.value })}
+          />
+        </label>
+        {!isCirc && (
+          <label className="text-[11px] text-[var(--mut)]">
+            Desc.
+            <input
+              type="text"
+              className="tf-input w-full mt-1 px-2 py-2 text-center text-sm tabular-nums"
+              value={x.rest ?? ''}
+              onChange={(e) => updateEx({ rest: e.target.value })}
+            />
+          </label>
+        )}
+      </div>
+
+      <div className="flex flex-wrap gap-1.5">
+        <button
+          type="button"
+          onClick={() => updateEx({ mt: '' })}
+          className={`min-h-[34px] px-3 rounded-lg text-xs font-medium border cursor-pointer ${
+            x.mt !== 'time'
+              ? 'bg-[var(--ac)] border-[var(--ac)] text-white'
+              : 'bg-[var(--surface-2)] border-[var(--line)]'
+          }`}
+        >
+          Reps
+        </button>
+        <button
+          type="button"
+          onClick={() => updateEx({ mt: 'time' })}
+          className={`min-h-[34px] px-3 rounded-lg text-xs font-medium border cursor-pointer ${
+            x.mt === 'time'
+              ? 'bg-[var(--ac)] border-[var(--ac)] text-white'
+              : 'bg-[var(--surface-2)] border-[var(--line)]'
+          }`}
+        >
+          Tiempo
+        </button>
+        <button
+          type="button"
+          onClick={() => updateEx({ bw: x.bw ? '' : '1' })}
+          className={`min-h-[34px] px-3 rounded-lg text-xs font-medium border cursor-pointer ${
+            x.bw
+              ? 'bg-[var(--ac)] border-[var(--ac)] text-white'
+              : 'bg-[var(--surface-2)] border-[var(--line)]'
+          }`}
+        >
+          {x.bw ? '✓ ' : ''}Usar mi peso corporal
+        </button>
+      </div>
+
+      <input
+        type="text"
+        className="tf-input w-full px-3 py-2 text-xs"
+        placeholder="Comentarios y observaciones del ejercicio"
+        value={x.o || ''}
+        onChange={(e) => updateEx({ o: e.target.value })}
+      />
+
+      {/* Annexes Section */}
+      <div className="pt-1 space-y-2">
+        <span className="block text-[11px] text-[var(--mut)]">
+          Anexo de {M.n}
+        </span>
+        {exAnnexes.map((a) => (
+          <div key={a.id} className="flex items-center gap-2">
+            {a.kind === 'img' ? (
+              <img
+                src={a.src}
+                alt={a.name}
+                className="h-14 rounded-lg border border-[var(--line)]"
+              />
+            ) : (
+              <a
+                href={a.src}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex-1 min-w-0 text-xs text-[var(--ac2)] break-all hover:underline"
+              >
+                ▶ {a.src}
+              </a>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                if (onDeleteAnnex) {
+                  onDeleteAnnex(a.id);
+                } else {
+                  onUpdateState((prev) => ({
+                    ...prev,
+                    annex: prev.annex.filter((it) => it.id !== a.id),
+                  }));
+                }
+              }}
+              className="p-1.5 text-[var(--danger)] cursor-pointer"
+            >
+              ✕
+            </button>
+          </div>
+        ))}
+        <div className="flex gap-2">
+          <input
+            type="url"
+            className="tf-input flex-1 px-3 py-1.5 text-xs"
+            placeholder="Link de video (YouTube, Instagram…)"
+            value={videoDraft}
+            onChange={(e) => onChangeVideoDraft(e.target.value)}
+          />
+          <button
+            type="button"
+            onClick={() => {
+              const url = videoDraft.trim();
+              if (!/^https?:\/\//.test(url)) return;
+              onUpdateState((prev) => ({
+                ...prev,
+                annex: [
+                  ...prev.annex,
+                  { id: uid(), name: x.n, kind: 'vid', src: url, m: M.id },
+                ],
+              }));
+              onChangeVideoDraft('');
+            }}
+            className="tf-btn-pri px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"
+          >
+            Agregar
+          </button>
+        </div>
+        <label className="inline-flex items-center gap-1.5 min-h-[34px] px-3 rounded-lg border border-[var(--line)] bg-[var(--surface-2)] text-xs font-medium cursor-pointer">
+          Subir imagen
+          <input
+            type="file"
+            accept="image/*"
+            hidden
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) onImageUpload(di, bi, xi, f);
+            }}
+          />
+        </label>
+      </div>
+    </Reorder.Item>
+  );
+}
+
 function PlanBlockItem({
   blockKey,
   b,
@@ -136,8 +429,51 @@ function PlanBlockItem({
   onDeleteAnnex,
 }: PlanBlockItemProps) {
   const dragControls = useDragControls();
+  const exKeysRef = useRef<string[]>([]);
   const isCirc = !!(b[2] && b[2].c);
   const d = M.d[di];
+
+  const getExKeys = (count: number): string[] => {
+    const prev = exKeysRef.current;
+    if (prev.length === count) return prev;
+    const next = prev.slice(0, count);
+    while (next.length < count) {
+      next.push(`ex_${uid()}_${next.length}`);
+    }
+    exKeysRef.current = next;
+    return next;
+  };
+
+  const exKeys = getExKeys(b[1].length);
+
+  const handleReorderExercises = (nextKeys: string[]) => {
+    const prevKeys = getExKeys(b[1].length);
+    const indexByKey = new Map(prevKeys.map((k, idx) => [k, idx]));
+    exKeysRef.current = nextKeys;
+    updateMonth((m) => {
+      const cur = m.d[di]?.b[bi]?.[1] || [];
+      const reordered = nextKeys
+        .map((k) => {
+          const oldIdx = indexByKey.get(k);
+          return oldIdx !== undefined ? cur[oldIdx] : undefined;
+        })
+        .filter((ex): ex is PlanExercise => Boolean(ex));
+      if (reordered.length === cur.length) {
+        m.d[di].b[bi][1] = reordered;
+      }
+      return m;
+    });
+  };
+
+  const handleDeleteExercise = (xi: number) => {
+    const cur = [...exKeysRef.current];
+    cur.splice(xi, 1);
+    exKeysRef.current = cur;
+    updateMonth((m) => {
+      m.d[di].b[bi][1].splice(xi, 1);
+      return m;
+    });
+  };
 
   return (
     <Reorder.Item
@@ -395,250 +731,40 @@ function PlanBlockItem({
         </div>
       )}
 
-      {/* Exercises in Block */}
-      <div className="divide-y divide-[var(--line)]/50">
+      {/* Reorderable Exercises in Block */}
+      <Reorder.Group
+        axis="y"
+        values={exKeys}
+        onReorder={handleReorderExercises}
+        as="div"
+        className="space-y-2"
+      >
         {b[1].map((x, xi) => {
-          const draftKey = `${blockKey},${xi}`;
-          const exAnnexes = S.annex.filter(
-            (a) => a.m === M.id && nz(a.name) === nz(x.n)
-          );
-          const updateEx = (patch: Partial<PlanExercise>) => {
-            updateMonth((m) => {
-              Object.assign(m.d[di].b[bi][1][xi], patch);
-              return m;
-            });
-          };
-
+          const exKey = exKeys[xi] || `${blockKey}:ex:${xi}`;
           return (
-            <div key={xi} className="py-3 space-y-2">
-              <div className="flex items-center gap-2">
-                <input
-                  type="text"
-                  className="tf-input flex-1 px-3 py-2 text-sm font-semibold"
-                  value={x.n}
-                  onChange={(e) => {
-                    const oldName = nz(x.n);
-                    const nextName = e.target.value;
-                    onUpdateState((prev) => {
-                      const list = [...(prev.plans[prev.user] || [])];
-                      const mCopy = structuredClone(list[prev.pm]);
-                      mCopy.d[di].b[bi][1][xi].n = nextName;
-                      list[prev.pm] = mCopy;
-                      const nextAnnex = prev.annex.map((a) =>
-                        a.m === M.id && nz(a.name) === oldName
-                          ? { ...a, name: nextName }
-                          : a
-                      );
-                      return {
-                        ...prev,
-                        plans: { ...prev.plans, [prev.user]: list },
-                        annex: nextAnnex,
-                      };
-                    });
-                  }}
-                />
-                <button
-                  type="button"
-                  onClick={() =>
-                    updateMonth((m) => {
-                      m.d[di].b[bi][1].splice(xi, 1);
-                      return m;
-                    })
-                  }
-                  aria-label="Eliminar ejercicio"
-                  className="p-2 text-[var(--danger)] cursor-pointer"
-                >
-                  ✕
-                </button>
-              </div>
-
-              <div
-                className={`grid gap-2 ${
-                  isCirc ? 'grid-cols-2' : 'grid-cols-2 sm:grid-cols-4'
-                }`}
-              >
-                {!isCirc && (
-                  <label className="text-[11px] text-[var(--mut)]">
-                    Series
-                    <input
-                      type="text"
-                      className="tf-input w-full mt-1 px-2 py-2 text-center text-sm tabular-nums"
-                      value={x.s ?? ''}
-                      onChange={(e) => updateEx({ s: e.target.value })}
-                    />
-                  </label>
-                )}
-                <label className="text-[11px] text-[var(--mut)]">
-                  {isCirc
-                    ? x.mt === 'time'
-                      ? 'Tiempo'
-                      : 'Reps'
-                    : x.mt === 'time'
-                    ? 'Tiempo (mm:ss)'
-                    : 'Reps'}
-                  <input
-                    type="text"
-                    className="tf-input w-full mt-1 px-2 py-2 text-center text-sm tabular-nums"
-                    value={x.r ?? ''}
-                    onChange={(e) => updateEx({ r: e.target.value })}
-                  />
-                </label>
-                <label className="text-[11px] text-[var(--mut)]">
-                  {x.bw ? 'Lastre (+kg)' : 'Kg'}
-                  <input
-                    type="text"
-                    className="tf-input w-full mt-1 px-2 py-2 text-center text-sm tabular-nums"
-                    value={x.kg ?? ''}
-                    onChange={(e) => updateEx({ kg: e.target.value })}
-                  />
-                </label>
-                {!isCirc && (
-                  <label className="text-[11px] text-[var(--mut)]">
-                    Desc.
-                    <input
-                      type="text"
-                      className="tf-input w-full mt-1 px-2 py-2 text-center text-sm tabular-nums"
-                      value={x.rest ?? ''}
-                      onChange={(e) => updateEx({ rest: e.target.value })}
-                    />
-                  </label>
-                )}
-              </div>
-
-              <div className="flex flex-wrap gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => updateEx({ mt: '' })}
-                  className={`min-h-[34px] px-3 rounded-lg text-xs font-medium border cursor-pointer ${
-                    x.mt !== 'time'
-                      ? 'bg-[var(--ac)] border-[var(--ac)] text-white'
-                      : 'bg-[var(--surface-2)] border-[var(--line)]'
-                  }`}
-                >
-                  Reps
-                </button>
-                <button
-                  type="button"
-                  onClick={() => updateEx({ mt: 'time' })}
-                  className={`min-h-[34px] px-3 rounded-lg text-xs font-medium border cursor-pointer ${
-                    x.mt === 'time'
-                      ? 'bg-[var(--ac)] border-[var(--ac)] text-white'
-                      : 'bg-[var(--surface-2)] border-[var(--line)]'
-                  }`}
-                >
-                  Tiempo
-                </button>
-                <button
-                  type="button"
-                  onClick={() => updateEx({ bw: x.bw ? '' : '1' })}
-                  className={`min-h-[34px] px-3 rounded-lg text-xs font-medium border cursor-pointer ${
-                    x.bw
-                      ? 'bg-[var(--ac)] border-[var(--ac)] text-white'
-                      : 'bg-[var(--surface-2)] border-[var(--line)]'
-                  }`}
-                >
-                  {x.bw ? '✓ ' : ''}Usar mi peso corporal
-                </button>
-              </div>
-
-              <input
-                type="text"
-                className="tf-input w-full px-3 py-2 text-xs"
-                placeholder="Comentarios y observaciones del ejercicio"
-                value={x.o || ''}
-                onChange={(e) => updateEx({ o: e.target.value })}
-              />
-
-              {/* Annexes Section */}
-              <div className="pt-1 space-y-2">
-                <span className="block text-[11px] text-[var(--mut)]">
-                  Anexo de {M.n}
-                </span>
-                {exAnnexes.map((a) => (
-                  <div key={a.id} className="flex items-center gap-2">
-                    {a.kind === 'img' ? (
-                      <img
-                        src={a.src}
-                        alt={a.name}
-                        className="h-14 rounded-lg border border-[var(--line)]"
-                      />
-                    ) : (
-                      <a
-                        href={a.src}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="flex-1 min-w-0 text-xs text-[var(--ac2)] break-all hover:underline"
-                      >
-                        ▶ {a.src}
-                      </a>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (onDeleteAnnex) {
-                          onDeleteAnnex(a.id);
-                        } else {
-                          onUpdateState((prev) => ({
-                            ...prev,
-                            annex: prev.annex.filter((it) => it.id !== a.id),
-                          }));
-                        }
-                      }}
-                      className="p-1.5 text-[var(--danger)] cursor-pointer"
-                    >
-                      ✕
-                    </button>
-                  </div>
-                ))}
-                <div className="flex gap-2">
-                  <input
-                    type="url"
-                    className="tf-input flex-1 px-3 py-1.5 text-xs"
-                    placeholder="Link de video (YouTube, Instagram…)"
-                    value={videoDrafts[draftKey] || ''}
-                    onChange={(e) =>
-                      setVideoDrafts((prev) => ({
-                        ...prev,
-                        [draftKey]: e.target.value,
-                      }))
-                    }
-                  />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const url = (videoDrafts[draftKey] || '').trim();
-                      if (!/^https?:\/\//.test(url)) return;
-                      onUpdateState((prev) => ({
-                        ...prev,
-                        annex: [
-                          ...prev.annex,
-                          { id: uid(), name: x.n, kind: 'vid', src: url, m: M.id },
-                        ],
-                      }));
-                      setVideoDrafts((prev) => ({ ...prev, [draftKey]: '' }));
-                    }}
-                    className="tf-btn-pri px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"
-                  >
-                    Agregar
-                  </button>
-                </div>
-                <label className="inline-flex items-center gap-1.5 min-h-[34px] px-3 rounded-lg border border-[var(--line)] bg-[var(--surface-2)] text-xs font-medium cursor-pointer">
-                  Subir imagen
-                  <input
-                    type="file"
-                    accept="image/*"
-                    hidden
-                    onChange={(e) => {
-                      const f = e.target.files?.[0];
-                      if (f) onImageUpload(di, bi, xi, f);
-                    }}
-                  />
-                </label>
-              </div>
-            </div>
+            <PlanExerciseItem
+              key={exKey}
+              exKey={exKey}
+              x={x}
+              xi={xi}
+              bi={bi}
+              di={di}
+              isCirc={isCirc}
+              M={M}
+              S={S}
+              videoDraft={videoDrafts[exKey] || ''}
+              onChangeVideoDraft={(val) =>
+                setVideoDrafts((prev) => ({ ...prev, [exKey]: val }))
+              }
+              onUpdateState={onUpdateState}
+              updateMonth={updateMonth}
+              onDeleteExercise={handleDeleteExercise}
+              onImageUpload={onImageUpload}
+              onDeleteAnnex={onDeleteAnnex}
+            />
           );
         })}
-      </div>
+      </Reorder.Group>
 
       <button
         type="button"
