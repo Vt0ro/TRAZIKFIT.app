@@ -58,6 +58,8 @@ export interface SessionTimer {
   auto?: number;
 }
 
+export type SessionStatus = 'pending' | 'completed';
+
 export interface TrainingSession {
   id: string;
   user: string;
@@ -72,6 +74,11 @@ export interface TrainingSession {
   tm?: SessionTimer;
   bw?: number;
   ts?: number;
+  status?: SessionStatus;
+  completedAt?: number;
+  durationSec?: number;
+  completedBy?: 'coach' | 'atleta';
+  completedByUid?: string;
   finishedAt?: number;
   updatedBy?: 'coach' | 'atleta';
   ownerUid?: string;
@@ -209,6 +216,7 @@ export interface AppState {
   iv?: IntervalSettings;
   snd?: SoundSettings;
   notifEnabled?: boolean;
+  achievements?: UserAchievements;
   mts?: number;
   cts?: number;
   mig3?: number;
@@ -332,4 +340,51 @@ export interface AppNotification {
   date?: string;
   athleteName?: string;
 }
+
+export type AchievementId =
+  | 'first_workout'
+  | 'weekly_streak'
+  | 'monthly_streak'
+  | 'milestone_5'
+  | 'milestone_10'
+  | 'milestone_25';
+
+export interface AchievementUnlock {
+  unlockedAt: number;
+  sessionId?: string;
+  detail?: string;
+}
+
+export interface AchievementDefinition {
+  id: AchievementId;
+  title: string;
+  shortDesc: string;
+  message: string;
+  category: 'first' | 'streak' | 'milestone';
+  target?: number;
+  accent: string;
+}
+
+export interface UserAchievements {
+  v: number;
+  countedSessionIds: string[];
+  unlocked: Partial<Record<AchievementId, AchievementUnlock>>;
+  retroactiveOptIn?: boolean;
+  retroactiveAt?: number;
+  updatedAt: number;
+}
+
+export type FinishOverlayPhase = 'saving' | 'error' | 'done';
+
+export interface FinishWorkoutOverlayState {
+  phase: FinishOverlayPhase;
+  session: TrainingSession;
+  durationSec: number;
+  errorMsg?: string;
+  alreadyCompleted?: boolean;
+  unlockedIds: AchievementId[];
+  totalWorkouts: number;
+  isCoachView: boolean;
+}
+
 

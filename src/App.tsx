@@ -16,6 +16,7 @@ import {
   getDocs,
   onSnapshot,
   query,
+  runTransaction,
   setDoc,
   updateDoc,
   where,
@@ -100,6 +101,15 @@ import { CloudSheet } from './components/CloudSheet';
 import { ImportRoutineSheet } from './components/ImportRoutineSheet';
 import { AthleteWorkoutView } from './components/AthleteWorkoutView';
 import { DeleteAthleteModal } from './components/DeleteAthleteModal';
+import { DeleteSessionModal } from './components/DeleteSessionModal';
+import { WorkoutFinishOverlay } from './components/WorkoutFinishOverlay';
+import {
+  computeSessionElapsedSec,
+  evaluateAchievementsForSession,
+  evaluateLegacyAchievements,
+  isSessionCompleted,
+  sanitizeAchievements,
+} from './lib/achievements';
 import { TeamView } from './views/TeamView';
 import { CalendarView } from './views/CalendarView';
 import { PlanView } from './views/PlanView';
@@ -117,6 +127,7 @@ import type {
   BlockConfig,
   CircuitIntervalTarget,
   DayPlan,
+  FinishWorkoutOverlayState,
   IntervalMode,
   InviteItem,
   MetricKey,
@@ -124,6 +135,7 @@ import type {
   NotifPermissionState,
   PlanExercise,
   RestTimerState,
+  SessionStatus,
   SoundSettings,
   TrainingSession,
   UserRoleState,
@@ -377,11 +389,38 @@ function parseFirestoreSession(
     const restoredOwnerUid =
       clean.ownerUid ??
       (typeof tmExtra?.own === 'string' && tmExtra.own.trim() ? tmExtra.own.trim() : undefined);
+    const rawStatus = (parsed as Record<string, unknown>).status;
+    const restoredStatus: SessionStatus | undefined =
+      rawStatus === 'completed' || rawStatus === 'pending' ? rawStatus : undefined;
+    const rawCompletedAt = Number((parsed as Record<string, unknown>).completedAt || 0);
+    const restoredCompletedAt =
+      Number.isFinite(rawCompletedAt) && rawCompletedAt > 0
+        ? rawCompletedAt
+        : restoredFinishedAt;
+    const rawDurationSec = Number((parsed as Record<string, unknown>).durationSec);
+    const restoredDurationSec =
+      Number.isFinite(rawDurationSec) && rawDurationSec >= 0 ? rawDurationSec : undefined;
+    const rawCompletedBy = (parsed as Record<string, unknown>).completedBy;
+    const restoredCompletedBy =
+      rawCompletedBy === 'coach' || rawCompletedBy === 'atleta' ? rawCompletedBy : undefined;
+    const rawCompletedByUid = (parsed as Record<string, unknown>).completedByUid;
+    const restoredCompletedByUid =
+      typeof rawCompletedByUid === 'string' && rawCompletedByUid.trim()
+        ? rawCompletedByUid.trim()
+        : undefined;
+
     return {
       ...clean,
       id: sanitizeSessionId(clean.id || id),
       ...(forcedUser ? { user: forcedUser } : {}),
-      ...(restoredFinishedAt ? { finishedAt: restoredFinishedAt } : {}),
+      ...(restoredStatus ? { status: restoredStatus } : {}),
+      ...(restoredCompletedAt ? { completedAt: restoredCompletedAt } : {}),
+      ...(restoredDurationSec !== undefined ? { durationSec: restoredDurationSec } : {}),
+      ...(restoredCompletedBy ? { completedBy: restoredCompletedBy } : {}),
+      ...(restoredCompletedByUid ? { completedByUid: restoredCompletedByUid } : {}),
+      ...(restoredFinishedAt || restoredCompletedAt
+        ? { finishedAt: restoredFinishedAt || restoredCompletedAt }
+        : {}),
       ...(restoredUpdatedBy ? { updatedBy: restoredUpdatedBy } : {}),
       ...(restoredOwnerUid ? { ownerUid: restoredOwnerUid } : {}),
     };
@@ -408,20 +447,32 @@ function buildFirestoreSessionPayload(s: TrainingSession, fixedTs?: number) {
     .filter((ex) => ex && typeof ex === 'object')
     .slice(0, 80);
 
-  const hasTimerOrMeta = Boolean(s.tm || s.finishedAt || s.updatedBy || s.ownerUid);
+  const effectiveCompletedAt = s.completedAt ?? s.finishedAt;
+  const hasTimerOrMeta = Boolean(s.tm || effectiveCompletedAt || s.updatedBy || s.ownerUid);
   const safeTm = hasTimerOrMeta
     ? stripUndefined({
         st: Number(s.tm?.st || 0),
         acc: Number(s.tm?.acc || 0),
         ...(s.tm?.auto ? { auto: Number(s.tm.auto) } : {}),
-        ...(s.finishedAt ? { fin: Number(s.finishedAt) } : {}),
+        ...(effectiveCompletedAt ? { fin: Number(effectiveCompletedAt) } : {}),
         ...(s.updatedBy ? { by: s.updatedBy } : {}),
         ...(s.ownerUid ? { own: String(s.ownerUid).slice(0, 128) } : {}),
       })
     : undefined;
 
-  // Strictly match firestore.rules isValidSession allowed keys:
-  // ['id', 'user', 'date', 'sport', 'name', 'mid', 'exercises', 'rpe', 'feel', 'notes', 'tm', 'bw', 'ts']
+  const safeStatus: SessionStatus | undefined =
+    s.status === 'completed' || s.status === 'pending'
+      ? s.status
+      : effectiveCompletedAt
+      ? 'completed'
+      : undefined;
+
+  const safeDuration =
+    typeof s.durationSec === 'number' && Number.isFinite(s.durationSec) && s.durationSec >= 0
+      ? Math.min(86400, Math.round(s.durationSec))
+      : undefined;
+
+  // Strictly match firestore.rules isValidSession allowed keys
   return stripUndefined({
     id: safeId,
     user: String(s.user || 'Atleta').slice(0, 60),
@@ -436,6 +487,15 @@ function buildFirestoreSessionPayload(s: TrainingSession, fixedTs?: number) {
     tm: safeTm,
     bw: safeBw,
     ts: fixedTs !== undefined ? fixedTs : Number(s.ts || Date.now()),
+    ...(safeStatus ? { status: safeStatus } : {}),
+    ...(effectiveCompletedAt ? { completedAt: Number(effectiveCompletedAt) } : {}),
+    ...(safeDuration !== undefined ? { durationSec: safeDuration } : {}),
+    ...(s.completedBy === 'coach' || s.completedBy === 'atleta'
+      ? { completedBy: s.completedBy }
+      : {}),
+    ...(typeof s.completedByUid === 'string' && s.completedByUid.trim()
+      ? { completedByUid: s.completedByUid.trim().slice(0, 128) }
+      : {}),
   });
 }
 
@@ -481,6 +541,10 @@ function MainApp() {
   const [importSheetOpen, setImportSheetOpen] = useState(false);
   const [deleteAthleteTarget, setDeleteAthleteTarget] = useState<string | null>(null);
   const [deleteAthleteBusy, setDeleteAthleteBusy] = useState(false);
+  const [deleteSessionTarget, setDeleteSessionTarget] = useState<TrainingSession | null>(null);
+  const [deleteSessionBusy, setDeleteSessionBusy] = useState(false);
+  const [deleteSessionError, setDeleteSessionError] = useState('');
+  const [finishOverlay, setFinishOverlay] = useState<FinishWorkoutOverlayState | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [notificationsSheetOpen, setNotificationsSheetOpen] = useState(false);
@@ -534,6 +598,8 @@ function MainApp() {
   const authEpochRef = useRef(0);
   const trainerUidCacheRef = useRef<Record<string, boolean>>({});
   const studentsSeqRef = useRef(0);
+  const finishBusyRef = useRef(false);
+  const finishingSessionIdRef = useRef<string | null>(null);
 
   const markRemoteState = useCallback((stateObj: AppState): AppState => {
     remoteStatesRef.current.add(stateObj);
@@ -880,20 +946,25 @@ function MainApp() {
         const key = `${targetUid}/${safeSid}`;
         const sig = buildFirestoreSessionSignature(sessionForTarget);
         nextSessionMap.set(key, sig);
+        if (finishingSessionIdRef.current === safeSid || finishingSessionIdRef.current === s.id) {
+          continue;
+        }
         if (lastPushedSessionsRef.current.get(key) !== sig) {
           await setDoc(doc(db, 'users', targetUid, 'sessions', safeSid), payload);
           lastPushedSessionsRef.current.set(key, sig);
         }
       }
 
-      for (const prevKey of Array.from(lastPushedSessionsRef.current.keys())) {
-        if (!nextSessionMap.has(prevKey)) {
-          const slash = prevKey.indexOf('/');
-          if (slash > 0) {
-            const tUid = prevKey.slice(0, slash);
-            const sid = prevKey.slice(slash + 1);
-            await deleteDoc(doc(db, 'users', tUid, 'sessions', sid));
-            lastPushedSessionsRef.current.delete(prevKey);
+      if (isTrainer) {
+        for (const prevKey of Array.from(lastPushedSessionsRef.current.keys())) {
+          if (!nextSessionMap.has(prevKey)) {
+            const slash = prevKey.indexOf('/');
+            if (slash > 0) {
+              const tUid = prevKey.slice(0, slash);
+              const sid = prevKey.slice(slash + 1);
+              await deleteDoc(doc(db, 'users', tUid, 'sessions', sid));
+              lastPushedSessionsRef.current.delete(prevKey);
+            }
           }
         }
       }
@@ -1601,6 +1672,19 @@ function MainApp() {
                       cts: Math.max(remoteCts, prev.cts || 0),
                     };
                     changed = true;
+                  }
+
+                  // Personal athlete achievements (never synced or shown on trainer side)
+                  if (d.achievements && typeof d.achievements === 'object') {
+                    const remoteAch = sanitizeAchievements(d.achievements);
+                    const prevUpdatedAt = prev.achievements?.updatedAt || 0;
+                    if (
+                      remoteAch.updatedAt >= prevUpdatedAt &&
+                      JSON.stringify(remoteAch) !== JSON.stringify(prev.achievements || null)
+                    ) {
+                      next = { ...next, achievements: remoteAch };
+                      changed = true;
+                    }
                   }
 
                   if (changed) {
@@ -3096,56 +3180,325 @@ function MainApp() {
     }));
   };
 
-  const handleFinishSession = (targetSession: TrainingSession) => {
+  const runFinishWorkoutTransaction = async (
+    baseSession: TrainingSession,
+    durationSec: number
+  ) => {
+    const curState = stateRef.current;
+    const currentUser = meRef.current;
+    const isTrainer = roleRef.current.role === 'trainer' || curState.role === 'coach';
+    const author: 'coach' | 'atleta' = isTrainer ? 'coach' : 'atleta';
     const now = Date.now();
-    const author: 'coach' | 'atleta' = stateRef.current.role === 'coach' ? 'coach' : 'atleta';
+    const safeSid = sanitizeSessionId(baseSession.id);
+
+    const stoppedTm = {
+      ...(baseSession.tm || { st: 0, acc: durationSec }),
+      st: 0,
+      acc: durationSec,
+    };
+
+    const completedSessionObj: TrainingSession = {
+      ...baseSession,
+      tm: stoppedTm,
+      exercises: baseSession.exercises.map((e) => ({
+        ...e,
+        sets: e.sets.map((st) => ({ ...st, done: true })),
+      })),
+      status: 'completed',
+      completedAt: now,
+      durationSec,
+      completedBy: author,
+      ...(currentUser?.uid ? { completedByUid: currentUser.uid } : {}),
+      finishedAt: now,
+      ts: now,
+      updatedBy: author,
+    };
+
+    const minLoadingMs = 1750;
+    const minWait = new Promise<void>((resolve) => {
+      window.setTimeout(resolve, minLoadingMs);
+    });
+
+    try {
+      let txOutcome: {
+        alreadyCompleted: boolean;
+        sessionToApply: TrainingSession;
+        newlyUnlocked: FinishWorkoutOverlayState['unlockedIds'];
+        totalWorkouts: number;
+        nextAchievements?: AppState['achievements'];
+        targetUid?: string;
+      };
+
+      if (currentUser && currentUser.emailVerified) {
+        const linkedUid = curState.linked?.[baseSession.user];
+        const targetUid = isTrainer ? linkedUid || currentUser.uid : currentUser.uid;
+        const hasAthleteAccount = !isTrainer || Boolean(linkedUid);
+        const sessRef = doc(db, 'users', targetUid, 'sessions', safeSid);
+        const userRef = doc(db, 'users', targetUid);
+
+        // Snapshot current calendar sessions so streak checks exclude deleted sessions & rest days
+        const allSessionsSnap = await getDocs(collection(db, 'users', targetUid, 'sessions'));
+        const plannedSessions: TrainingSession[] = [];
+        allSessionsSnap.forEach((docSnap) => {
+          const parsed = parseFirestoreSession(
+            docSnap.id,
+            docSnap.data() as Record<string, unknown>,
+            baseSession.user
+          );
+          if (parsed) plannedSessions.push(parsed);
+        });
+
+        txOutcome = await runTransaction(db, async (tx) => {
+          const liveSessSnap = await tx.get(sessRef);
+          const liveParsed = liveSessSnap.exists()
+            ? parseFirestoreSession(
+                safeSid,
+                liveSessSnap.data() as Record<string, unknown>,
+                baseSession.user
+              )
+            : null;
+
+          if (liveParsed && isSessionCompleted(liveParsed)) {
+            let currentAch = curState.achievements;
+            if (hasAthleteAccount) {
+              const userSnap = await tx.get(userRef);
+              if (userSnap.exists()) {
+                currentAch = sanitizeAchievements(
+                  (userSnap.data() as Record<string, unknown>).achievements
+                );
+              }
+            }
+            return {
+              alreadyCompleted: true,
+              sessionToApply: liveParsed,
+              newlyUnlocked: [],
+              totalWorkouts: currentAch?.countedSessionIds?.length || 0,
+              ...(hasAthleteAccount && currentAch ? { nextAchievements: currentAch } : {}),
+              targetUid,
+            };
+          }
+
+          const finalForTarget: TrainingSession =
+            isTrainer && !linkedUid
+              ? { ...completedSessionObj, ownerUid: currentUser.uid }
+              : completedSessionObj;
+          const payload = buildFirestoreSessionPayload(finalForTarget, now);
+
+          if (hasAthleteAccount) {
+            const userSnap = await tx.get(userRef);
+            const userRaw = userSnap.exists() ? (userSnap.data() as Record<string, unknown>) : null;
+            const currentAch = sanitizeAchievements(userRaw?.achievements);
+            const evalRes = evaluateAchievementsForSession({
+              current: currentAch,
+              completedSession: finalForTarget,
+              plannedSessions,
+              now,
+            });
+            tx.set(sessRef, payload);
+            if (userSnap.exists()) {
+              tx.update(userRef, stripUndefined({ achievements: evalRes.nextAchievements }));
+            }
+            return {
+              alreadyCompleted: false,
+              sessionToApply: finalForTarget,
+              newlyUnlocked: evalRes.newlyUnlocked,
+              totalWorkouts: evalRes.totalWorkouts,
+              nextAchievements: evalRes.nextAchievements,
+              targetUid,
+            };
+          }
+
+          tx.set(sessRef, payload);
+          return {
+            alreadyCompleted: false,
+            sessionToApply: finalForTarget,
+            newlyUnlocked: [],
+            totalWorkouts: 0,
+            targetUid,
+          };
+        });
+
+        await minWait;
+
+        if (txOutcome.targetUid) {
+          lastPushedSessionsRef.current.set(
+            `${txOutcome.targetUid}/${safeSid}`,
+            buildFirestoreSessionSignature(txOutcome.sessionToApply)
+          );
+        }
+      } else {
+        await minWait;
+        const evalRes = !isTrainer
+          ? evaluateAchievementsForSession({
+              current: curState.achievements,
+              completedSession: completedSessionObj,
+              plannedSessions: curState.sessions.filter(
+                (x) => x.user === baseSession.user && x.sport === baseSession.sport
+              ),
+              now,
+            })
+          : null;
+        txOutcome = {
+          alreadyCompleted: false,
+          sessionToApply: completedSessionObj,
+          newlyUnlocked: evalRes?.newlyUnlocked || [],
+          totalWorkouts: evalRes?.totalWorkouts || 0,
+          ...(evalRes ? { nextAchievements: evalRes.nextAchievements } : {}),
+        };
+      }
+
+      setS((prev) =>
+        markRemoteState({
+          ...prev,
+          sessions: prev.sessions.map((s) =>
+            s.id === baseSession.id ? txOutcome.sessionToApply : s
+          ),
+          ...(!isTrainer && txOutcome.nextAchievements
+            ? { achievements: txOutcome.nextAchievements }
+            : {}),
+        })
+      );
+
+      finishingSessionIdRef.current = null;
+      finishBusyRef.current = false;
+      setActiveSessionId(null);
+      playActionCue('save');
+      setFinishOverlay({
+        phase: 'done',
+        session: txOutcome.sessionToApply,
+        durationSec:
+          txOutcome.sessionToApply.durationSec ?? durationSec,
+        alreadyCompleted: txOutcome.alreadyCompleted,
+        unlockedIds: isTrainer ? [] : txOutcome.newlyUnlocked,
+        totalWorkouts: txOutcome.totalWorkouts,
+        isCoachView: isTrainer,
+      });
+    } catch (err) {
+      await minWait;
+      finishingSessionIdRef.current = null;
+      finishBusyRef.current = false;
+      setFinishOverlay({
+        phase: 'error',
+        session: baseSession,
+        durationSec,
+        errorMsg: friendlyFirestoreError(err),
+        unlockedIds: [],
+        totalWorkouts: 0,
+        isCoachView: isTrainer,
+      });
+    }
+  };
+
+  const handleFinishSession = (targetSession: TrainingSession) => {
+    if (finishBusyRef.current) return;
+    const curState = stateRef.current;
+    const latest = curState.sessions.find((s) => s.id === targetSession.id) || targetSession;
+    if (isSessionCompleted(latest)) return;
+    if (!latest.tm?.st && !((latest.tm?.acc ?? 0) > 0)) return;
+
+    const now = Date.now();
+    const durationSec = computeSessionElapsedSec(latest, now);
+    const pausedSnapshot: TrainingSession = {
+      ...latest,
+      tm: {
+        ...(latest.tm || { st: 0, acc: 0 }),
+        st: 0,
+        acc: durationSec,
+      },
+      durationSec,
+      ts: now,
+    };
+
+    finishBusyRef.current = true;
+    finishingSessionIdRef.current = sanitizeSessionId(latest.id);
+
+    // Immediately stop timer on screen and in state, without marking completed until transaction commits
     setS((prev) => ({
       ...prev,
       sessions: prev.sessions.map((s) => {
-        if (s.id !== targetSession.id && !s.tm?.st) return s;
-        const tm = s.tm;
-        const stoppedTm = tm
-          ? {
-              ...tm,
-              acc: (tm.acc || 0) + (tm.st ? (now - tm.st) / 1000 : 0),
-              st: 0,
-            }
-          : undefined;
-        if (s.id !== targetSession.id) {
-          return { ...s, tm: stoppedTm };
-        }
+        if (s.id === latest.id) return pausedSnapshot;
+        if (!s.tm?.st) return s;
         return {
           ...s,
-          tm: stoppedTm,
-          exercises: s.exercises.map((e) => ({
-            ...e,
-            sets: e.sets.map((st) => ({ ...st, done: true })),
-          })),
-          ts: now,
-          finishedAt: now,
-          updatedBy: author,
+          tm: {
+            ...s.tm,
+            acc: (s.tm.acc || 0) + (now - s.tm.st) / 1000,
+            st: 0,
+          },
         };
       }),
     }));
+
     setRestTimer(null);
     handledRestEndRef.current = null;
     setLastActiveSessionId(null);
     releaseWakeLock();
     setIntervalRunner((prev) => {
       if (!prev) return null;
-      if (prev.circuit?.sessionId === targetSession.id) {
+      if (prev.circuit?.sessionId === latest.id) {
         return null;
       }
       if (!prev.running) return prev;
       const acc = prev.acc + (prev.st ? (now - prev.st) / 1000 : 0);
       return { ...prev, acc, st: 0, running: false };
     });
-    if (lastCircuitTarget?.sessionId === targetSession.id) {
+    if (lastCircuitTarget?.sessionId === latest.id) {
       setLastCircuitTarget(null);
     }
-    setActiveSessionId(null);
-    playActionCue('save');
-    showToast('Entrenamiento finalizado ✓');
+
+    const isTrainer = roleRef.current.role === 'trainer' || curState.role === 'coach';
+    setFinishOverlay({
+      phase: 'saving',
+      session: pausedSnapshot,
+      durationSec,
+      unlockedIds: [],
+      totalWorkouts: 0,
+      isCoachView: isTrainer,
+    });
+
+    void runFinishWorkoutTransaction(pausedSnapshot, durationSec);
+  };
+
+  const handleRetryFinishSession = () => {
+    if (!finishOverlay || finishBusyRef.current) return;
+    finishBusyRef.current = true;
+    finishingSessionIdRef.current = sanitizeSessionId(finishOverlay.session.id);
+    setFinishOverlay((prev) => (prev ? { ...prev, phase: 'saving', errorMsg: undefined } : prev));
+    void runFinishWorkoutTransaction(finishOverlay.session, finishOverlay.durationSec);
+  };
+
+  const handleAuthorizeLegacyAchievements = async () => {
+    const currentUser = meRef.current;
+    const curState = stateRef.current;
+    if (!currentUser || !currentUser.emailVerified) return;
+    if (roleRef.current.role === 'trainer' || curState.role === 'coach') return;
+
+    const result = evaluateLegacyAchievements({
+      current: curState.achievements,
+      allSessions: curState.sessions,
+      sport: curState.sport,
+      user: curState.user,
+    });
+
+    try {
+      await updateDoc(doc(db, 'users', currentUser.uid), {
+        achievements: result.nextAchievements,
+      });
+      setS((prev) =>
+        markRemoteState({
+          ...prev,
+          achievements: result.nextAchievements,
+        })
+      );
+      playActionCue('save');
+      showToast(
+        result.newlyUnlocked.length > 0
+          ? `¡Se desbloquearon ${result.newlyUnlocked.length} medalla(s)!`
+          : 'Sesiones anteriores incluidas en tus logros'
+      );
+    } catch (err) {
+      showToast(friendlyFirestoreError(err));
+    }
   };
 
   const handleUnfinishSession = (targetSession: TrainingSession) => {
@@ -3155,9 +3508,17 @@ function MainApp() {
       ...prev,
       sessions: prev.sessions.map((s) => {
         if (s.id !== targetSession.id) return s;
-        const { finishedAt: _omit, ...rest } = s;
+        const {
+          finishedAt: _omitFin,
+          completedAt: _omitComp,
+          completedBy: _omitBy,
+          completedByUid: _omitUid,
+          durationSec: _omitDur,
+          ...rest
+        } = s;
         return {
           ...rest,
+          status: 'pending',
           exercises: s.exercises.map((e) => ({
             ...e,
             sets: e.sets.map((st) => ({ ...st, done: false })),
@@ -3181,6 +3542,11 @@ function MainApp() {
       tm: undefined,
       rpe: 0,
       feel: 0,
+      status: undefined,
+      completedAt: undefined,
+      durationSec: undefined,
+      completedBy: undefined,
+      completedByUid: undefined,
       finishedAt: undefined,
       updatedBy: author,
       ts: Date.now(),
@@ -3195,30 +3561,52 @@ function MainApp() {
     showToast('Sesión duplicada (+7 días)');
   };
 
-  const handleDeleteSession = async (id: string) => {
-    const cur = stateRef.current;
-    const target = cur.sessions.find((s) => s.id === id);
-    const nextSessions = cur.sessions.filter((s) => s.id !== id);
-    const nextState: AppState = { ...cur, sessions: nextSessions };
-    setS(nextState);
-    if (activeSessionId === id) setActiveSessionId(null);
+  const handleRequestDeleteSession = (session: TrainingSession) => {
+    if (stateRef.current.role !== 'coach') return;
+    setDeleteSessionError('');
+    setDeleteSessionTarget(session);
+  };
 
-    const user = meRef.current;
-    if (target && user && user.emailVerified) {
-      const targetUid = cur.linked?.[target.user] || user.uid;
-      try {
-        lastPushedSessionsRef.current.delete(`${targetUid}/${id}`);
-        await deleteDoc(doc(db, 'users', targetUid, 'sessions', id));
-        const candidateUrls = collectStorageUrlsFromSessions([target]);
-        if (candidateUrls.length) {
-          await deleteUnusedStorageUrls(candidateUrls, collectStorageUrlsFromState(nextState));
-        }
-      } catch (err) {
-        setCloudMsg(friendlyFirestoreError(err));
-      }
+  const handleConfirmDeleteSession = async (target: TrainingSession) => {
+    if (stateRef.current.role !== 'coach') return;
+    if (isSessionCompleted(target)) {
+      setDeleteSessionError('No se puede eliminar una sesión ya completada.');
+      return;
     }
-    playActionCue('delete');
-    showToast('Eliminada correctamente');
+
+    const cur = stateRef.current;
+    const safeSid = sanitizeSessionId(target.id);
+    const user = meRef.current;
+    setDeleteSessionBusy(true);
+    setDeleteSessionError('');
+
+    try {
+      if (user && user.emailVerified) {
+        const targetUid = cur.linked?.[target.user] || user.uid;
+        await deleteDoc(doc(db, 'users', targetUid, 'sessions', safeSid));
+        lastPushedSessionsRef.current.delete(`${targetUid}/${safeSid}`);
+        lastPushedSessionsRef.current.delete(`${targetUid}/${target.id}`);
+      }
+
+      const nextSessions = cur.sessions.filter(
+        (s) => s.id !== target.id && sanitizeSessionId(s.id) !== safeSid
+      );
+      const nextState: AppState = { ...cur, sessions: nextSessions };
+      setS(markRemoteState(nextState));
+      if (activeSessionId === target.id) setActiveSessionId(null);
+      setDeleteSessionTarget(null);
+
+      const candidateUrls = collectStorageUrlsFromSessions([target]);
+      if (candidateUrls.length) {
+        await deleteUnusedStorageUrls(candidateUrls, collectStorageUrlsFromState(nextState));
+      }
+      playActionCue('delete');
+      showToast('Sesión eliminada correctamente');
+    } catch (err) {
+      setDeleteSessionError(friendlyFirestoreError(err));
+    } finally {
+      setDeleteSessionBusy(false);
+    }
   };
 
   const handleClearSessions = async (scope: 'month' | 'all') => {
@@ -3886,6 +4274,7 @@ function MainApp() {
           onOpenSession={(id) => setActiveSessionId(id)}
           onDayTap={handleDayTap}
           onClearSessions={handleClearSessions}
+          onRequestDeleteSession={isCoach ? handleRequestDeleteSession : undefined}
           onOpenNotifications={() => setNotificationsSheetOpen(true)}
           onRequestNotificationPermission={() => {
             void handleRequestNotifPermission();
@@ -4042,6 +4431,7 @@ function MainApp() {
           onDeleteBodyWeight={handleDeleteBodyWeight}
           onAddAthlete={handleAddAthlete}
           onDeleteAthlete={handleRequestDeleteAthlete}
+          onAuthorizeLegacyAchievements={!isCoach ? handleAuthorizeLegacyAchievements : undefined}
         />
       )}
 
@@ -4056,6 +4446,7 @@ function MainApp() {
         restLeft={restLeft}
         nowTick={nowTick}
         sound={S.snd || DEFAULT_SOUND_SETTINGS}
+        finishBusy={finishOverlay?.phase === 'saving'}
         onToggleSound={handleToggleSound}
         onClose={() => setActiveSessionId(null)}
         onGoToProfile={() => {
@@ -4067,7 +4458,7 @@ function MainApp() {
         onUnfinishSession={handleUnfinishSession}
         onStartCircuitIntervals={handleStartCircuitIntervals}
         onDuplicatePlus7={handleDuplicatePlus7}
-        onDeleteSession={isCoach ? handleDeleteSession : undefined}
+        onDeleteSession={isCoach ? handleRequestDeleteSession : undefined}
         onTimerAction={handleTimerAction}
         onAutoTimer={handleAutoTimer}
         onStartWorkTimer={handleStartWorkTimer}
@@ -4077,12 +4468,14 @@ function MainApp() {
         date={dayPickerDate}
         sessions={dayPickerSessions}
         os={resolvedOS}
+        isCoach={isCoach}
         onClose={() => setDayPickerDate(null)}
         onSelectSession={(id) => {
           setDayPickerDate(null);
           setActiveSessionId(id);
         }}
         onCreateManualSession={handleCreateManualSession}
+        onRequestDeleteSession={isCoach ? handleRequestDeleteSession : undefined}
       />
 
       <NotificationsSheet
@@ -4176,6 +4569,27 @@ function MainApp() {
         busy={deleteAthleteBusy}
         onClose={() => setDeleteAthleteTarget(null)}
         onConfirmDelete={handleConfirmDeleteAthlete}
+      />
+
+      <DeleteSessionModal
+        session={deleteSessionTarget}
+        os={resolvedOS}
+        busy={deleteSessionBusy}
+        errorMsg={deleteSessionError}
+        onClose={() => {
+          if (!deleteSessionBusy) {
+            setDeleteSessionTarget(null);
+            setDeleteSessionError('');
+          }
+        }}
+        onConfirmDelete={handleConfirmDeleteSession}
+      />
+
+      <WorkoutFinishOverlay
+        state={finishOverlay}
+        onRetry={handleRetryFinishSession}
+        onDismissError={() => setFinishOverlay(null)}
+        onCloseDone={() => setFinishOverlay(null)}
       />
 
       <AnimatePresence>

@@ -10,9 +10,11 @@ import {
   History,
   Maximize2,
   Play,
+  Trash2,
 } from 'lucide-react';
 import { BarChart } from '../components/Charts';
 import { haptic } from '../lib/audioHaptics';
+import { isSessionCompleted } from '../lib/achievements';
 import {
   DN,
   MET,
@@ -33,7 +35,6 @@ import {
 import {
   formatNotifTime,
   formatRelativeDayLabel,
-  isSessionFullyDone,
 } from '../lib/notifications';
 import type {
   ActiveView,
@@ -41,6 +42,7 @@ import type {
   AppState,
   MetricKey,
   NotifPermissionState,
+  TrainingSession,
 } from '../types/trazik';
 
 interface CalendarViewProps {
@@ -55,6 +57,7 @@ interface CalendarViewProps {
   onOpenSession: (id: string) => void;
   onDayTap: (date: string) => void;
   onClearSessions: (scope: 'month' | 'all') => void;
+  onRequestDeleteSession?: (session: TrainingSession) => void;
   onOpenNotifications?: () => void;
   onRequestNotificationPermission?: () => void;
 }
@@ -73,6 +76,7 @@ export function CalendarView({
   onOpenSession,
   onDayTap,
   onClearSessions,
+  onRequestDeleteSession,
   onOpenNotifications,
   onRequestNotificationPermission,
 }: CalendarViewProps) {
@@ -105,7 +109,7 @@ export function CalendarView({
   const sessionOverview = useMemo(() => {
     const completed = L.filter(
       (s) =>
-        isSessionFullyDone(s) ||
+        isSessionCompleted(s) ||
         (s.date < today && s.exercises.some((e) => e.sets.some((st) => st.done)))
     ).sort((a, b) => b.date.localeCompare(a.date));
     const lastCompleted = completed[0] || null;
@@ -119,7 +123,7 @@ export function CalendarView({
       totalSeries += t.series;
     });
 
-    const upcoming = L.filter((s) => s.date >= today && !isSessionFullyDone(s)).sort((a, b) =>
+    const upcoming = L.filter((s) => s.date >= today && !isSessionCompleted(s)).sort((a, b) =>
       a.date.localeCompare(b.date)
     );
     const nextSession = upcoming[0] || null;
@@ -239,9 +243,7 @@ export function CalendarView({
                 </span>
                 <div className="space-y-1">
                   {daySessions.map((s) => {
-                    const allDone =
-                      s.exercises.length > 0 &&
-                      s.exercises.every((e) => e.sets.every((x) => x.done));
+                    const allDone = isSessionCompleted(s);
                     const isTodayPending = isToday && !allDone;
                     return (
                       <button
@@ -345,42 +347,57 @@ export function CalendarView({
               <div className="flex-1 min-w-0 space-y-2">
                 {daySessions.map((s) => {
                   const t = tot(S, s);
-                  const allDone = isSessionFullyDone(s);
+                  const allDone = isSessionCompleted(s);
                   return (
-                    <button
-                      key={s.id}
-                      type="button"
-                      onClick={() => {
-                        haptic('light');
-                        onOpenSession(s.id);
-                      }}
-                      className={`w-full text-left rounded-xl px-3 py-2.5 flex items-center justify-between gap-2 border cursor-pointer transition-colors ${
-                        !allDone
-                          ? 'bg-gradient-to-r from-[#321C6A]/55 to-[var(--surface-2)] border-[var(--ac2)]/40 hover:border-[var(--ac2)]'
-                          : 'bg-[var(--surface-2)] border-[var(--line)]/70 hover:border-[var(--ac2)]/50'
-                      }`}
-                    >
-                      <div className="min-w-0">
-                        <span className="block font-medium text-sm truncate">
-                          {s.name || 'Sesión'}
-                        </span>
-                        <span className="block text-xs text-[var(--mut)]">
-                          {t.series} series · {fmt(t.ton)} kg
-                          {t.rpe ? ` · RPE ${t.rpe.toFixed(1)}` : ''}
-                        </span>
-                      </div>
-                      {allDone ? (
-                        <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-400 shrink-0">
-                          <CheckCircle2 className="w-4 h-4" />
-                          Lista
-                        </span>
-                      ) : (
-                        <span className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[var(--ac)] text-white text-[11px] font-semibold shrink-0">
-                          <Maximize2 className="w-3 h-3" />
-                          Entrenar
-                        </span>
+                    <div key={s.id} className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          haptic('light');
+                          onOpenSession(s.id);
+                        }}
+                        className={`flex-1 min-w-0 text-left rounded-xl px-3 py-2.5 flex items-center justify-between gap-2 border cursor-pointer transition-colors ${
+                          !allDone
+                            ? 'bg-gradient-to-r from-[#321C6A]/55 to-[var(--surface-2)] border-[var(--ac2)]/40 hover:border-[var(--ac2)]'
+                            : 'bg-[var(--surface-2)] border-[var(--line)]/70 hover:border-[var(--ac2)]/50'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <span className="block font-medium text-sm truncate">
+                            {s.name || 'Sesión'}
+                          </span>
+                          <span className="block text-xs text-[var(--mut)]">
+                            {t.series} series · {fmt(t.ton)} kg
+                            {t.rpe ? ` · RPE ${t.rpe.toFixed(1)}` : ''}
+                          </span>
+                        </div>
+                        {allDone ? (
+                          <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-400 shrink-0">
+                            <CheckCircle2 className="w-4 h-4" />
+                            Lista
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[var(--ac)] text-white text-[11px] font-semibold shrink-0">
+                            <Maximize2 className="w-3 h-3" />
+                            Entrenar
+                          </span>
+                        )}
+                      </button>
+                      {S.role === 'coach' && onRequestDeleteSession && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            haptic('light');
+                            onRequestDeleteSession(s);
+                          }}
+                          aria-label={`Eliminar sesión ${s.name || ''}`}
+                          title="Eliminar sesión del día"
+                          className="tf-tap w-11 h-11 rounded-xl border border-[var(--line)] bg-[var(--surface-2)] text-[var(--mut)] hover:text-[var(--danger)] hover:border-[var(--danger)]/45 flex items-center justify-center shrink-0 cursor-pointer"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
                       )}
-                    </button>
+                    </div>
                   );
                 })}
                 <button

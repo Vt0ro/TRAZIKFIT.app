@@ -139,6 +139,9 @@
         },
         "cts": {
           "type": "number"
+        },
+        "achievements": {
+          "type": "object"
         }
       },
       "required": ["coaches", "cn", "name", "email", "ath", "ts"]
@@ -196,6 +199,24 @@
         },
         "ts": {
           "type": "number"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "completed"]
+        },
+        "completedAt": {
+          "type": "number"
+        },
+        "durationSec": {
+          "type": "number"
+        },
+        "completedBy": {
+          "type": "string",
+          "enum": ["coach", "atleta"]
+        },
+        "completedByUid": {
+          "type": "string",
+          "maxLength": 128
         }
       },
       "required": ["id", "user", "date", "sport", "exercises", "ts"]

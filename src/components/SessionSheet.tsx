@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react';
-import { CheckCircle2, Pause, Play, RotateCcw, Timer, Volume2, VolumeX } from 'lucide-react';
+import { CheckCircle2, Pause, Play, RotateCcw, Timer, Trash2, Volume2, VolumeX } from 'lucide-react';
 import { BottomSheet } from './BottomSheet';
 import { BarChart } from './Charts';
-import { isSessionFullyDone } from '../lib/notifications';
+import { isSessionCompleted, isWorkoutInProgress } from '../lib/achievements';
 import {
   DEFAULT_SOUND_SETTINGS,
   haptic,
@@ -46,6 +46,7 @@ interface SessionSheetProps {
   restLeft: number;
   nowTick: number;
   sound: SoundSettings;
+  finishBusy?: boolean;
   onToggleSound: () => void;
   onClose: () => void;
   onGoToProfile: () => void;
@@ -55,7 +56,7 @@ interface SessionSheetProps {
   onUnfinishSession?: (s: TrainingSession) => void;
   onStartCircuitIntervals: (target: CircuitIntervalTarget) => void;
   onDuplicatePlus7: (s: TrainingSession) => void;
-  onDeleteSession: (id: string) => void;
+  onDeleteSession: (s: TrainingSession) => void;
   onTimerAction: (action: string) => void;
   onAutoTimer: (s: TrainingSession, exerciseIndex: number) => void;
   onStartWorkTimer: (s: TrainingSession, exIdx: number, setIdx: number) => void;
@@ -69,6 +70,7 @@ export function SessionSheet({
   restTimer,
   restLeft,
   sound,
+  finishBusy = false,
   onToggleSound,
   onClose,
   onGoToProfile,
@@ -85,10 +87,8 @@ export function SessionSheet({
 }: SessionSheetProps) {
   const [timerExpanded, setTimerExpanded] = useState(false);
   const [zoomedSrc, setZoomedSrc] = useState<string | null>(null);
-  const [confirmDelete, setConfirmDelete] = useState(false);
 
   useEffect(() => {
-    setConfirmDelete(false);
     setZoomedSrc(null);
   }, [session?.id]);
 
@@ -96,6 +96,8 @@ export function SessionSheet({
   const snd = sound || DEFAULT_SOUND_SETTINGS;
 
   const s = session;
+  const completed = isSessionCompleted(s);
+  const workoutInProgress = isWorkoutInProgress(s);
   const elapsed = tmEl(s);
   const running = !!(s.tm && s.tm.st);
   const zero = !s.tm || (!s.tm.st && !(s.tm.acc > 0));
@@ -1138,40 +1140,19 @@ export function SessionSheet({
             >
               Repetir +7 días
             </button>
-            {S.role !== 'atleta' &&
-              (confirmDelete ? (
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      haptic('medium');
-                      setConfirmDelete(false);
-                      onDeleteSession(s.id);
-                    }}
-                    className="min-h-[44px] px-3.5 rounded-xl bg-[var(--danger)] text-white text-xs font-semibold cursor-pointer"
-                  >
-                    ¿Eliminar? Sí
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setConfirmDelete(false)}
-                    className="min-h-[44px] px-3 rounded-xl border border-[var(--line)] bg-[var(--surface-2)] text-xs font-medium cursor-pointer"
-                  >
-                    No
-                  </button>
-                </div>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => {
-                    haptic('light');
-                    setConfirmDelete(true);
-                  }}
-                  className="min-h-[44px] px-4 rounded-xl bg-[var(--danger)]/15 text-[var(--danger)] text-xs font-semibold cursor-pointer"
-                >
-                  Eliminar
-                </button>
-              ))}
+            {S.role === 'coach' && (
+              <button
+                type="button"
+                onClick={() => {
+                  haptic('light');
+                  onDeleteSession(s);
+                }}
+                className="min-h-[44px] px-4 rounded-xl bg-[var(--danger)]/15 text-[var(--danger)] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Eliminar sesión</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={onClose}
@@ -1181,11 +1162,11 @@ export function SessionSheet({
             </button>
           </div>
 
-          {Boolean(s.finishedAt) || isSessionFullyDone(s) ? (
+          {completed ? (
             <div className="space-y-2">
               <div className="flex items-center justify-center gap-2 rounded-2xl border border-emerald-500/35 bg-emerald-500/10 px-4 py-2.5 text-xs font-semibold text-emerald-300">
                 <CheckCircle2 className="w-4 h-4 shrink-0" />
-                <span>Entrenamiento marcado como finalizado</span>
+                <span>Entrenamiento marcado como completado</span>
               </div>
               {onUnfinishSession && (
                 <button
@@ -1203,18 +1184,27 @@ export function SessionSheet({
               )}
             </div>
           ) : (
-            <button
-              type="button"
-              onClick={() => {
-                unlockAudio();
-                haptic('success');
-                onFinishSession(s);
-              }}
-              className="tf-tap w-full min-h-[52px] rounded-2xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-bold flex items-center justify-center gap-2 shadow-lg shadow-emerald-950/35 cursor-pointer transition-colors"
-            >
-              <CheckCircle2 className="w-5 h-5" />
-              <span>Finalizar entrenamiento</span>
-            </button>
+            <div className="space-y-1.5">
+              <button
+                type="button"
+                disabled={!workoutInProgress || finishBusy}
+                onClick={() => {
+                  if (!workoutInProgress || finishBusy) return;
+                  unlockAudio();
+                  haptic('success');
+                  onFinishSession(s);
+                }}
+                className="tf-tap w-full min-h-[52px] rounded-2xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-bold flex items-center justify-center gap-2 shadow-lg shadow-emerald-950/35 cursor-pointer transition-colors disabled:opacity-45 disabled:pointer-events-none"
+              >
+                <CheckCircle2 className="w-5 h-5" />
+                <span>{finishBusy ? 'Guardando…' : 'Finalizar entrenamiento'}</span>
+              </button>
+              {!workoutInProgress && (
+                <p className="text-center text-xs text-[var(--mut)]">
+                  Inicia el cronómetro de la sesión para poder finalizar el entrenamiento.
+                </p>
+              )}
+            </div>
           )}
         </div>
       </div>

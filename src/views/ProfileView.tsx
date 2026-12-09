@@ -17,6 +17,7 @@ import {
   Volume2,
 } from 'lucide-react';
 import type { User } from 'firebase/auth';
+import { AchievementsSection } from '../components/AchievementsSection';
 import { LineChart } from '../components/Charts';
 import { PWAInstallButton } from '../components/PWABanners';
 import {
@@ -53,6 +54,7 @@ interface ProfileViewProps {
   onDeleteBodyWeight: (id: string) => void;
   onAddAthlete: (name: string) => string | null;
   onDeleteAthlete: (name: string) => void;
+  onAuthorizeLegacyAchievements?: () => Promise<void> | void;
 }
 
 export function ProfileView({
@@ -74,6 +76,7 @@ export function ProfileView({
   onDeleteBodyWeight,
   onAddAthlete,
   onDeleteAthlete,
+  onAuthorizeLegacyAchievements,
 }: ProfileViewProps) {
   const today = todayStr();
   const [bwInput, setBwInput] = useState('');
@@ -247,6 +250,14 @@ export function ProfileView({
               <b className="block text-2xl font-bold tabular-nums mt-1">{stats.ser}</b>
             </div>
           </div>
+
+          {/* Mis logros (personal athlete-only section, never shown to trainer) */}
+          {S.role !== 'coach' && (
+            <AchievementsSection
+              S={S}
+              onAuthorizeLegacyCount={onAuthorizeLegacyAchievements}
+            />
+          )}
 
           {/* Bodyweight Card */}
           <div className="tf-card p-4 space-y-3">

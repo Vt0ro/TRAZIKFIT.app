@@ -112,7 +112,7 @@ service cloud.firestore {
     // ---------- Validation Blueprints ----------
     function isValidUserData(d) {
       return d.keys().hasAll(['coaches', 'cn', 'name', 'email', 'ath', 'ts'])
-        && d.keys().hasOnly(['coaches', 'cn', 'name', 'email', 'ath', 'ts', 'meta', 'cplans', 'cts'])
+        && d.keys().hasOnly(['coaches', 'cn', 'name', 'email', 'ath', 'ts', 'meta', 'cplans', 'cts', 'achievements'])
         && d.coaches is list && d.coaches.size() <= 10
         && (d.coaches.size() == 0 || d.coaches[0] is string)
         && d.cn is map
@@ -122,12 +122,15 @@ service cloud.firestore {
         && d.ts is number
         && (!('meta' in d) || d.meta is map)
         && (!('cplans' in d) || d.cplans is map)
-        && (!('cts' in d) || d.cts is number);
+        && (!('cts' in d) || d.cts is number)
+        && (!('achievements' in d)
+            || (d.achievements is map
+                && d.achievements.keys().hasOnly(['v', 'countedSessionIds', 'unlocked', 'retroactiveOptIn', 'retroactiveAt', 'updatedAt'])));
     }
 
     function isValidSession(d, sid) {
       return d.keys().hasAll(['id', 'user', 'date', 'sport', 'exercises', 'ts'])
-        && d.keys().hasOnly(['id', 'user', 'date', 'sport', 'name', 'mid', 'exercises', 'rpe', 'feel', 'notes', 'tm', 'bw', 'ts'])
+        && d.keys().hasOnly(['id', 'user', 'date', 'sport', 'name', 'mid', 'exercises', 'rpe', 'feel', 'notes', 'tm', 'bw', 'ts', 'status', 'completedAt', 'durationSec', 'completedBy', 'completedByUid'])
         && d.id is string && d.id == sid && d.id.size() <= 128
         && d.user is string && d.user.size() <= 60
         && d.date is string && d.date.size() == 10 && d.date.matches('^\\d{4}-\\d{2}-\\d{2}$')
@@ -141,7 +144,12 @@ service cloud.firestore {
         && (!('feel' in d) || (d.feel is number && d.feel >= 0 && d.feel <= 5))
         && (!('notes' in d) || (d.notes is string && d.notes.size() <= 2000))
         && (!('tm' in d) || d.tm is map)
-        && (!('bw' in d) || (d.bw is number && d.bw >= 0 && d.bw <= 500));
+        && (!('bw' in d) || (d.bw is number && d.bw >= 0 && d.bw <= 500))
+        && (!('status' in d) || d.status in ['pending', 'completed'])
+        && (!('completedAt' in d) || (d.completedAt is number && d.completedAt >= 0))
+        && (!('durationSec' in d) || (d.durationSec is number && d.durationSec >= 0 && d.durationSec <= 86400))
+        && (!('completedBy' in d) || d.completedBy in ['coach', 'atleta'])
+        && (!('completedByUid' in d) || (d.completedByUid is string && d.completedByUid.size() <= 128));
     }
 
     function isValidInvite(d, id) {
@@ -207,9 +215,9 @@ service cloud.firestore {
 
       allow update: if isVerified() && isValidId(uid) && isValidUserData(incoming()) && (
         (request.auth.uid == uid && coachesOk()
-          && incoming().diff(existing()).affectedKeys().hasOnly(['coaches', 'cn', 'name', 'email', 'ath', 'ts', 'meta']))
+          && incoming().diff(existing()).affectedKeys().hasOnly(['coaches', 'cn', 'name', 'email', 'ath', 'ts', 'meta', 'achievements']))
         || (isTrainer() && !isTrainerUid(uid) && request.auth.uid in existing().coaches
-            && incoming().diff(existing()).affectedKeys().hasOnly(['cplans', 'cts']))
+            && incoming().diff(existing()).affectedKeys().hasOnly(['cplans', 'cts', 'achievements']))
         || (isTrainer() && request.auth.uid in existing().coaches
             && trainerSelfUnlinkOk()
             && incoming().diff(existing()).affectedKeys().hasOnly(['coaches', 'cn', 'cplans', 'cts']))
@@ -234,9 +242,9 @@ service cloud.firestore {
             request.auth.uid == uid
             || (isTrainer() && linked(uid))
           );
-        allow delete: if isVerified() && isValidId(uid) && isValidId(sid) && (
+        allow delete: if isVerified() && isValidId(uid) && isValidId(sid) && isTrainer() && (
           request.auth.uid == uid
-          || (isTrainer() && linked(uid))
+          || linked(uid)
         );
       }
     }

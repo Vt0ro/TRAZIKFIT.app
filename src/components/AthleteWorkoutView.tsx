@@ -10,11 +10,12 @@ import {
   Plus,
   RotateCcw,
   Timer,
+  Trash2,
   Volume2,
   VolumeX,
   X,
 } from 'lucide-react';
-import { isSessionFullyDone } from '../lib/notifications';
+import { isSessionCompleted, isWorkoutInProgress } from '../lib/achievements';
 import {
   DEFAULT_SOUND_SETTINGS,
   haptic,
@@ -54,6 +55,7 @@ interface AthleteWorkoutViewProps {
   restLeft: number;
   nowTick: number;
   sound: SoundSettings;
+  finishBusy?: boolean;
   onToggleSound: () => void;
   onClose: () => void;
   onGoToProfile: () => void;
@@ -62,7 +64,7 @@ interface AthleteWorkoutViewProps {
   onUnfinishSession?: (s: TrainingSession) => void;
   onStartCircuitIntervals: (target: CircuitIntervalTarget) => void;
   onDuplicatePlus7: (s: TrainingSession) => void;
-  onDeleteSession?: (id: string) => void;
+  onDeleteSession?: (s: TrainingSession) => void;
   onTimerAction: (action: string) => void;
   onAutoTimer: (s: TrainingSession, exerciseIndex: number) => void;
   onStartWorkTimer: (s: TrainingSession, exIdx: number, setIdx: number) => void;
@@ -130,6 +132,7 @@ export function AthleteWorkoutView({
   restTimer,
   restLeft,
   sound,
+  finishBusy = false,
   onToggleSound,
   onClose,
   onGoToProfile,
@@ -147,7 +150,6 @@ export function AthleteWorkoutView({
   const [slideDir, setSlideDir] = useState(0);
   const [timerExpanded, setTimerExpanded] = useState(false);
   const [zoomedSrc, setZoomedSrc] = useState<string | null>(null);
-  const [confirmDelete, setConfirmDelete] = useState(false);
 
   const stepBtnRefs = useRef<Record<number, HTMLButtonElement | null>>({});
   const scrollBodyRef = useRef<HTMLDivElement>(null);
@@ -173,7 +175,6 @@ export function AthleteWorkoutView({
     setSlideDir(0);
     setTimerExpanded(false);
     setZoomedSrc(null);
-    setConfirmDelete(false);
   }, [session?.id]);
 
   const steps = useMemo(
@@ -199,6 +200,8 @@ export function AthleteWorkoutView({
   if (!session) return null;
 
   const s = session;
+  const completed = isSessionCompleted(s);
+  const workoutInProgress = isWorkoutInProgress(s);
   const snd = sound || DEFAULT_SOUND_SETTINGS;
   const elapsed = tmEl(s);
   const running = !!(s.tm && s.tm.st);
@@ -320,6 +323,9 @@ export function AthleteWorkoutView({
                 };
                 return { ...cur, exercises: exs };
               });
+              if (nextDone) {
+                onAutoTimer(s, i);
+              }
             }}
             title="Completar ejercicio"
             className={`tf-tap w-10 h-10 sm:w-11 sm:h-11 rounded-2xl border flex items-center justify-center text-lg font-bold shrink-0 cursor-pointer ${
@@ -750,7 +756,7 @@ export function AthleteWorkoutView({
       {/* Top Bar + Always-Visible Timer Header */}
       <header className="shrink-0 bg-[var(--bg)]/95 backdrop-blur-xl border-b border-[var(--line)]">
         <div className="max-w-3xl mx-auto px-4 pt-2.5 pb-2 space-y-2">
-          {/* Session Title & Close */}
+          {/* Session Title, Coach Delete & Close */}
           <div className="flex items-center justify-between gap-2">
             <button
               type="button"
@@ -771,13 +777,34 @@ export function AthleteWorkoutView({
               </span>
             </div>
 
-            <button
-              type="button"
-              onClick={() => goToStep(steps.length - 1)}
-              className="tf-tap min-h-[34px] px-3 rounded-xl bg-emerald-600/20 border border-emerald-500/40 text-emerald-300 text-xs font-semibold shrink-0 cursor-pointer"
-            >
-              Finalizar
-            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {S.role === 'coach' && onDeleteSession && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    haptic('light');
+                    onDeleteSession(s);
+                  }}
+                  aria-label="Eliminar sesión del día"
+                  title="Eliminar sesión del día"
+                  className="tf-tap w-9 h-9 rounded-xl border border-[var(--line)] bg-[var(--surface)] flex items-center justify-center text-[var(--mut)] hover:text-[var(--danger)] hover:border-[var(--danger)]/45 cursor-pointer"
+                >
+                  <Trash2 className="w-4 h-4" />
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => goToStep(steps.length - 1)}
+                className={`tf-tap min-h-[34px] px-3 rounded-xl border text-xs font-semibold shrink-0 cursor-pointer ${
+                  workoutInProgress && !completed
+                    ? 'bg-emerald-600/20 border-emerald-500/40 text-emerald-300'
+                    : 'bg-[var(--surface-2)] border-[var(--line)] text-[var(--mut)]'
+                }`}
+              >
+                Resumen
+              </button>
+            </div>
           </div>
 
           {/* Always-Visible Sticky Session + Work/Rest Timer Bar */}
@@ -1359,48 +1386,27 @@ export function AthleteWorkoutView({
                           }
                         />
                       </div>
-                      {onDeleteSession &&
-                        (confirmDelete ? (
-                          <div className="flex items-center gap-2 pt-1">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                haptic('medium');
-                                setConfirmDelete(false);
-                                onDeleteSession(s.id);
-                              }}
-                              className="flex-1 min-h-[40px] px-3.5 rounded-xl bg-[var(--danger)] text-white text-xs font-semibold cursor-pointer"
-                            >
-                              ¿Confirmar eliminar sesión?
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setConfirmDelete(false)}
-                              className="min-h-[40px] px-4 rounded-xl border border-[var(--line)] bg-[var(--surface-2)] text-xs font-medium cursor-pointer"
-                            >
-                              No
-                            </button>
-                          </div>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              haptic('light');
-                              setConfirmDelete(true);
-                            }}
-                            className="w-full min-h-[40px] px-4 rounded-xl bg-[var(--danger)]/15 text-[var(--danger)] text-xs font-semibold cursor-pointer"
-                          >
-                            Eliminar sesión
-                          </button>
-                        ))}
+                      {S.role === 'coach' && onDeleteSession && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            haptic('light');
+                            onDeleteSession(s);
+                          }}
+                          className="w-full min-h-[42px] px-4 rounded-xl bg-[var(--danger)]/15 text-[var(--danger)] text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>Eliminar sesión de este día</span>
+                        </button>
+                      )}
                     </div>
                   )}
 
-                  {Boolean(s.finishedAt) || isSessionFullyDone(s) ? (
+                  {completed ? (
                     <div className="space-y-2.5 pt-1">
                       <div className="flex items-center justify-center gap-2 rounded-2xl border border-emerald-500/35 bg-emerald-500/10 px-4 py-3 text-xs font-semibold text-emerald-300">
                         <CheckCircle2 className="w-4 h-4 shrink-0" />
-                        <span>Entrenamiento marcado como finalizado</span>
+                        <span>Entrenamiento marcado como completado</span>
                       </div>
                       <div className="flex flex-col sm:flex-row gap-2">
                         {onUnfinishSession && (
@@ -1430,18 +1436,29 @@ export function AthleteWorkoutView({
                       </div>
                     </div>
                   ) : (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        unlockAudio();
-                        haptic('success');
-                        onFinishSession(s);
-                      }}
-                      className="tf-tap w-full min-h-[54px] rounded-2xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-bold flex items-center justify-center gap-2 shadow-lg shadow-emerald-950/35 cursor-pointer transition-colors"
-                    >
-                      <CheckCircle2 className="w-5 h-5" />
-                      <span>Finalizar entrenamiento</span>
-                    </button>
+                    <div className="space-y-2">
+                      <button
+                        type="button"
+                        disabled={!workoutInProgress || finishBusy}
+                        onClick={() => {
+                          if (!workoutInProgress || finishBusy) return;
+                          unlockAudio();
+                          haptic('success');
+                          onFinishSession(s);
+                        }}
+                        className="tf-tap w-full min-h-[54px] rounded-2xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-bold flex items-center justify-center gap-2 shadow-lg shadow-emerald-950/35 cursor-pointer transition-colors disabled:opacity-45 disabled:pointer-events-none"
+                      >
+                        <CheckCircle2 className="w-5 h-5" />
+                        <span>
+                          {finishBusy ? 'Guardando…' : 'Finalizar entrenamiento'}
+                        </span>
+                      </button>
+                      {!workoutInProgress && (
+                        <p className="text-center text-xs text-[var(--mut)]">
+                          Inicia el cronómetro de la sesión para poder finalizar el entrenamiento.
+                        </p>
+                      )}
+                    </div>
                   )}
                 </div>
               )}
@@ -1468,7 +1485,7 @@ export function AthleteWorkoutView({
           </span>
 
           {currentStep?.kind === 'finish' ? (
-            Boolean(s.finishedAt) || isSessionFullyDone(s) ? (
+            completed ? (
               onUnfinishSession ? (
                 <button
                   type="button"
@@ -1494,15 +1511,17 @@ export function AthleteWorkoutView({
             ) : (
               <button
                 type="button"
+                disabled={!workoutInProgress || finishBusy}
                 onClick={() => {
+                  if (!workoutInProgress || finishBusy) return;
                   unlockAudio();
                   haptic('success');
                   onFinishSession(s);
                 }}
-                className="tf-tap min-h-[46px] px-4 rounded-xl bg-emerald-600 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                className="tf-tap min-h-[46px] px-4 rounded-xl bg-emerald-600 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:pointer-events-none"
               >
                 <CheckCircle2 className="w-4 h-4" />
-                <span>Finalizar</span>
+                <span>{finishBusy ? 'Guardando…' : 'Finalizar'}</span>
               </button>
             )
           ) : (
