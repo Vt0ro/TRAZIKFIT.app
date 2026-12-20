@@ -410,4 +410,6 @@ export interface ChatMessage {
   sessionDate?: string;
   readByCoach?: boolean;
   readByAthlete?: boolean;
+  deliveryState?: 'sending' | 'sent' | 'failed';
+  errorMsg?: string;
 }

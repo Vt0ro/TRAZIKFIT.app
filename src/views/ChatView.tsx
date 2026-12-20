@@ -1,13 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   BellRing,
   Check,
   CheckCheck,
   CheckCircle2,
   ClipboardList,
+  Clock,
   Lock,
   MessageCircle,
   RefreshCw,
+  RotateCcw,
   Send,
   Weight,
 } from 'lucide-react';
@@ -27,6 +30,8 @@ interface ChatViewProps {
   errorMsg?: string;
   onSelectAthlete: (athleteName: string) => void;
   onSendMessage: (text: string) => Promise<void>;
+  onRetryMessage?: (msg: ChatMessage) => void;
+  onReconnect?: () => void;
   onOpenSession: (sessionId: string) => void;
   onOpenCloud: () => void;
   onOpenNotifications: () => void;
@@ -90,16 +95,31 @@ export function ChatView({
   errorMsg,
   onSelectAthlete,
   onSendMessage,
+  onRetryMessage,
+  onReconnect,
   onOpenSession,
   onOpenCloud,
   onOpenNotifications,
   onMarkThreadRead,
 }: ChatViewProps) {
   const [draft, setDraft] = useState('');
-  const [sending, setSending] = useState(false);
   const bottomRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const lastThreadRef = useRef(activeAthlete);
 
   const canChat = isCoach ? isCurrentAthleteLinked : hasLinkedCoach;
+
+  const hasUnreadIncoming = useMemo(
+    () =>
+      messages.some(
+        (m) =>
+          m.senderUid !== myUid &&
+          m.deliveryState !== 'sending' &&
+          m.deliveryState !== 'failed' &&
+          (isCoach ? !m.readByCoach : !m.readByAthlete)
+      ),
+    [messages, myUid, isCoach]
+  );
 
   const grouped = useMemo(() => {
     const out: Array<{ label: string; items: ChatMessage[] }> = [];
@@ -116,29 +136,31 @@ export function ChatView({
   }, [messages]);
 
   useEffect(() => {
-    if (canChat) {
+    if (canChat && hasUnreadIncoming) {
       onMarkThreadRead();
     }
-  }, [canChat, activeAthlete, messages.length, onMarkThreadRead]);
+  }, [canChat, hasUnreadIncoming, onMarkThreadRead]);
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    const switchedThread = lastThreadRef.current !== activeAthlete;
+    lastThreadRef.current = activeAthlete;
+    bottomRef.current?.scrollIntoView({
+      behavior: switchedThread ? 'auto' : 'smooth',
+      block: 'end',
+    });
   }, [messages.length, activeAthlete]);
 
-  const handleSubmit = async (e?: React.FormEvent) => {
+  const handleSubmit = (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     const cleaned = draft.trim();
-    if (!cleaned || sending || !canChat) return;
-    setSending(true);
+    if (!cleaned || !canChat) return;
     setDraft('');
     haptic('light');
-    try {
-      await onSendMessage(cleaned);
-    } catch {
-      setDraft(cleaned);
-    } finally {
-      setSending(false);
-    }
+    inputRef.current?.focus();
+    // Fire optimistically without blocking composer so rapid-fire messages feel instant
+    void onSendMessage(cleaned).catch(() => {
+      // Error state and inline retry button are tracked directly on the failed message bubble
+    });
   };
 
   return (
@@ -253,8 +275,23 @@ export function ChatView({
           <>
             <div className="flex-1 min-h-0 overflow-y-auto px-3.5 py-3 space-y-4">
               {errorMsg && (
-                <div className="rounded-xl border border-amber-500/40 bg-amber-500/12 px-3 py-2 text-xs text-amber-200">
-                  {errorMsg}
+                <div className="rounded-xl border border-amber-500/40 bg-amber-500/12 px-3 py-2.5 text-xs text-amber-200 flex items-center justify-between gap-2.5">
+                  <span className="flex items-start gap-2 min-w-0">
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-300" />
+                    <span className="leading-snug break-words">{errorMsg}</span>
+                  </span>
+                  {onReconnect && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        haptic('light');
+                        onReconnect();
+                      }}
+                      className="tf-tap shrink-0 px-2.5 py-1.5 rounded-lg bg-amber-500/20 border border-amber-400/40 text-[11px] font-semibold text-amber-100 cursor-pointer"
+                    >
+                      Reintentar
+                    </button>
+                  )}
                 </div>
               )}
 
@@ -321,29 +358,47 @@ export function ChatView({
 
                       const mine = msg.senderUid === myUid;
                       const readByOther = isCoach ? Boolean(msg.readByAthlete) : Boolean(msg.readByCoach);
+                      const isSending = msg.deliveryState === 'sending';
+                      const isFailed = msg.deliveryState === 'failed';
                       return (
                         <div
                           key={msg.id}
                           className={`flex flex-col ${mine ? 'items-end' : 'items-start'}`}
                         >
                           <div
-                            className={`max-w-[82%] sm:max-w-[72%] rounded-2xl px-3.5 py-2.5 text-sm leading-snug break-words whitespace-pre-wrap ${
+                            className={`max-w-[82%] sm:max-w-[72%] rounded-2xl px-3.5 py-2.5 text-sm leading-snug break-words whitespace-pre-wrap transition-opacity ${
                               mine
-                                ? 'bg-[var(--ac)] text-white rounded-br-md'
+                                ? isFailed
+                                  ? 'bg-rose-500/20 border border-rose-400/50 text-[var(--tx)] rounded-br-md'
+                                  : `bg-[var(--ac)] text-white rounded-br-md ${isSending ? 'opacity-80' : ''}`
                                 : 'bg-[var(--surface-2)] border border-[var(--line)] text-[var(--tx)] rounded-bl-md'
                             }`}
                           >
                             {msg.text}
                           </div>
-                          <div className="flex items-center gap-1 mt-0.5 px-1 text-[10px] text-[var(--mut)] tabular-nums">
+                          <div className="flex items-center gap-1.5 mt-0.5 px-1 text-[10px] text-[var(--mut)] tabular-nums">
                             <span>{formatClock(msg.createdAt)}</span>
-                            {mine && (
+                            {mine && isFailed ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  haptic('light');
+                                  onRetryMessage?.(msg);
+                                }}
+                                className="inline-flex items-center gap-1 text-rose-300 font-semibold hover:underline cursor-pointer"
+                              >
+                                <RotateCcw className="w-3 h-3" />
+                                <span>No enviado · Reintentar</span>
+                              </button>
+                            ) : mine && isSending ? (
+                              <Clock className="w-3 h-3 opacity-75 animate-pulse" />
+                            ) : mine ? (
                               readByOther ? (
                                 <CheckCheck className="w-3.5 h-3.5 text-[var(--ac2)]" />
                               ) : (
-                                <Check className="w-3 h-3 opacity-70" />
+                                <Check className="w-3 h-3 opacity-75" />
                               )
-                            )}
+                            ) : null}
                           </div>
                         </div>
                       );
@@ -360,9 +415,12 @@ export function ChatView({
               className="shrink-0 p-2.5 sm:p-3 border-t border-[var(--line)]/70 bg-[var(--surface)] flex items-end gap-2"
             >
               <input
+                ref={inputRef}
                 type="text"
                 value={draft}
                 maxLength={1500}
+                autoComplete="off"
+                enterKeyHint="send"
                 onChange={(e) => setDraft(e.target.value)}
                 placeholder={
                   isCoach
@@ -373,7 +431,7 @@ export function ChatView({
               />
               <button
                 type="submit"
-                disabled={!draft.trim() || sending}
+                disabled={!draft.trim()}
                 aria-label="Enviar mensaje"
                 className="tf-tap tf-btn-pri w-11 h-11 rounded-2xl flex items-center justify-center shrink-0 cursor-pointer disabled:opacity-45 disabled:pointer-events-none"
               >

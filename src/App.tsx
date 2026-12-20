@@ -22,6 +22,7 @@ import {
   setDoc,
   updateDoc,
   where,
+  writeBatch,
   type Unsubscribe,
 } from 'firebase/firestore';
 import {
@@ -31,6 +32,7 @@ import {
   collectStorageUrlsFromState,
   db,
   deleteUnusedStorageUrls,
+  friendlyChatError,
   friendlyFirestoreError,
   googleProvider,
   isProjectStorageUrl,
@@ -602,7 +604,9 @@ function MainApp() {
   );
   const [notifBanner, setNotifBanner] = useState<AppNotification | null>(null);
   const [chatMessagesByUid, setChatMessagesByUid] = useState<Record<string, ChatMessage[]>>({});
-  const [chatError, setChatError] = useState('');
+  const [chatPendingByUid, setChatPendingByUid] = useState<Record<string, ChatMessage[]>>({});
+  const [chatListenError, setChatListenError] = useState('');
+  const [chatSendError, setChatSendError] = useState('');
 
   // Live timers state
   const [restTimer, setRestTimer] = useState<RestTimerState | null>(() => loadSavedRestTimer());
@@ -628,6 +632,8 @@ function MainApp() {
   const cloudUnsubsRef = useRef<Unsubscribe[]>([]);
   const studentUnsubsRef = useRef<Record<string, Unsubscribe>>({});
   const chatUnsubsRef = useRef<Record<string, Unsubscribe>>({});
+  const chatMessagesByUidRef = useRef<Record<string, ChatMessage[]>>({});
+  chatMessagesByUidRef.current = chatMessagesByUid;
   const chatEventThrottleRef = useRef<Record<string, number>>({});
   const lastSpecificPlanEventRef = useRef<Record<string, number>>({});
   const lastPushedSessionsRef = useRef<Map<string, string>>(new Map());
@@ -824,19 +830,34 @@ function MainApp() {
         eventType?: ChatEventType;
         sessionId?: string;
         sessionDate?: string;
+        retryMsgId?: string;
       },
       options?: { silentError?: boolean }
     ) => {
       const user = meRef.current;
-      if (!user || !user.emailVerified || !targetUid) return;
+      if (!user || !targetUid) return;
+      if (!user.emailVerified) {
+        if (!options?.silentError) {
+          setChatSendError('Verifica tu correo con Google para enviar mensajes en el chat.');
+        }
+        return;
+      }
       const cleanText = params.text.trim().slice(0, 1500);
       if (!cleanText) return;
-      const isCoachSender = stateRef.current.role === 'coach';
+      const isCoachSender =
+        stateRef.current.role === 'coach' ||
+        roleRef.current.role === 'trainer' ||
+        roleRef.current.admin;
       const senderRole: 'coach' | 'atleta' = isCoachSender ? 'coach' : 'atleta';
       const fallbackName = isCoachSender
         ? cleanName(user.displayName || '') || (user.email || '').split('@')[0] || 'Entrenador'
         : athleteNameRef.current || stateRef.current.user || cleanName(user.displayName || '') || 'Atleta';
-      const msgId = sanitizeMsgId(`msg_${Date.now()}_${uid()}`);
+
+      const prevList = chatMessagesByUidRef.current[targetUid] || [];
+      const maxExistingTs = prevList.reduce((acc, m) => Math.max(acc, m.createdAt), 0);
+      const createdAt = Math.max(Date.now(), maxExistingTs + 1);
+      // Fresh ID on retry avoids Firestore treating a re-send of an existing doc as an unauthorized update
+      const msgId = sanitizeMsgId(`msg_${createdAt}_${uid()}`);
       const safeSessionDate =
         params.sessionDate && /^\d{4}-\d{2}-\d{2}$/.test(params.sessionDate)
           ? params.sessionDate
@@ -848,19 +869,65 @@ function MainApp() {
         senderRole,
         senderName: fallbackName.slice(0, 80),
         text: cleanText,
-        createdAt: Date.now(),
+        createdAt,
         ...(params.eventType ? { eventType: params.eventType } : {}),
         ...(params.sessionId ? { sessionId: String(params.sessionId).slice(0, 128) } : {}),
         ...(safeSessionDate ? { sessionDate: safeSessionDate } : {}),
         readByCoach: isCoachSender,
         readByAthlete: !isCoachSender,
       });
+
+      const isUserText = params.kind === 'text' && !options?.silentError;
+      if (isUserText) {
+        const optimistic: ChatMessage = {
+          ...(payload as unknown as ChatMessage),
+          deliveryState: 'sending',
+        };
+        setChatPendingByUid((prev) => {
+          const cur = (prev[targetUid] || []).filter(
+            (m) => m.id !== params.retryMsgId && m.id !== msgId
+          );
+          return { ...prev, [targetUid]: [...cur, optimistic] };
+        });
+        setChatSendError('');
+      }
+
       try {
         await setDoc(doc(db, 'users', targetUid, 'messages', msgId), payload);
-        if (!options?.silentError) setChatError('');
+        if (isUserText) {
+          setChatPendingByUid((prev) => {
+            const cur = prev[targetUid];
+            if (!cur) return prev;
+            const next = cur.filter((m) => m.id !== msgId && m.id !== params.retryMsgId);
+            return { ...prev, [targetUid]: next };
+          });
+          setChatSendError('');
+        }
       } catch (err) {
+        const friendly = friendlyChatError(err);
+        if (isUserText) {
+          setChatPendingByUid((prev) => {
+            const cur = prev[targetUid] || [];
+            const exists = cur.some((m) => m.id === msgId);
+            const updated = exists
+              ? cur.map((m) =>
+                  m.id === msgId
+                    ? { ...m, deliveryState: 'failed' as const, errorMsg: friendly }
+                    : m
+                )
+              : [
+                  ...cur,
+                  {
+                    ...(payload as unknown as ChatMessage),
+                    deliveryState: 'failed' as const,
+                    errorMsg: friendly,
+                  },
+                ];
+            return { ...prev, [targetUid]: updated };
+          });
+          setChatSendError(friendly);
+        }
         if (!options?.silentError) {
-          setChatError(friendlyFirestoreError(err));
           throw err;
         }
       }
@@ -878,6 +945,7 @@ function MainApp() {
       );
       chatUnsubsRef.current[targetUid] = onSnapshot(
         q,
+        { includeMetadataChanges: true },
         (snap) => {
           if (authEpochRef.current !== myEpoch) return;
           const items: ChatMessage[] = [];
@@ -886,14 +954,31 @@ function MainApp() {
               d.id,
               d.data() as Record<string, unknown>
             );
-            if (parsed) items.push(parsed);
+            if (parsed) {
+              items.push({
+                ...parsed,
+                deliveryState: d.metadata.hasPendingWrites ? 'sending' : 'sent',
+              });
+            }
           });
-          items.sort((a, b) => a.createdAt - b.createdAt);
+          items.sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
           setChatMessagesByUid((prev) => ({ ...prev, [targetUid]: items }));
-          setChatError('');
+          setChatListenError('');
+
+          if (items.length > 0) {
+            const confirmedIds = new Set(items.map((m) => m.id));
+            setChatPendingByUid((prev) => {
+              const cur = prev[targetUid];
+              if (!cur || !cur.length) return prev;
+              const remaining = cur.filter((m) => !confirmedIds.has(m.id));
+              return remaining.length === cur.length
+                ? prev
+                : { ...prev, [targetUid]: remaining };
+            });
+          }
 
           const user = meRef.current;
-          if (!user || snap.metadata.hasPendingWrites) return;
+          if (!user || snap.metadata.hasPendingWrites || snap.metadata.fromCache) return;
           const wm = notifWmRef.current;
           const baselines = wm.chatBaselines || (wm.chatBaselines = {});
           const lastTsMap = wm.lastChatTsByUid || (wm.lastChatTsByUid = {});
@@ -952,14 +1037,17 @@ function MainApp() {
         },
         (err) => {
           if (authEpochRef.current !== myEpoch) return;
-          const code = (err as { code?: string })?.code || '';
-          if (code === 'permission-denied') {
-            setChatError(
-              'El chat aún no está habilitado en las reglas de Firestore. Actualiza firestore.rules en Firebase Console.'
-            );
-          } else {
-            setChatError(friendlyFirestoreError(err));
+          // Detach dead listener so re-opening Chat or pressing Reintentar can cleanly re-subscribe
+          const unsub = chatUnsubsRef.current[targetUid];
+          if (unsub) {
+            try {
+              unsub();
+            } catch {
+              // ignore
+            }
+            delete chatUnsubsRef.current[targetUid];
           }
+          setChatListenError(friendlyChatError(err));
         }
       );
     },
@@ -969,22 +1057,38 @@ function MainApp() {
   const handleMarkChatThreadRead = useCallback((targetUid: string) => {
     const user = meRef.current;
     if (!user || !user.emailVerified || !targetUid) return;
-    const isCoachNow = stateRef.current.role === 'coach';
-    setChatMessagesByUid((prev) => {
-      const list = prev[targetUid];
-      if (!list || !list.length) return prev;
-      const unread = list.filter((m) =>
-        m.senderUid !== user.uid && (isCoachNow ? !m.readByCoach : !m.readByAthlete)
-      );
-      if (!unread.length) return prev;
-      unread.forEach((m) => {
-        const fieldPatch = isCoachNow ? { readByCoach: true } : { readByAthlete: true };
-        void updateDoc(doc(db, 'users', targetUid, 'messages', m.id), fieldPatch).catch(() => {});
+    const isCoachNow =
+      stateRef.current.role === 'coach' ||
+      roleRef.current.role === 'trainer' ||
+      roleRef.current.admin;
+    const list = chatMessagesByUidRef.current[targetUid];
+    if (!list || !list.length) return;
+    const unread = list.filter(
+      (m) =>
+        m.deliveryState !== 'sending' &&
+        m.deliveryState !== 'failed' &&
+        m.senderUid !== user.uid &&
+        (isCoachNow ? !m.readByCoach : !m.readByAthlete)
+    );
+    if (!unread.length) return;
+
+    const fieldPatch = isCoachNow ? { readByCoach: true } : { readByAthlete: true };
+    for (let i = 0; i < unread.length; i += 400) {
+      const batch = writeBatch(db);
+      unread.slice(i, i + 400).forEach((m) => {
+        batch.update(doc(db, 'users', targetUid, 'messages', m.id), fieldPatch);
       });
+      void batch.commit().catch(() => {});
+    }
+
+    setChatMessagesByUid((prev) => {
+      const cur = prev[targetUid];
+      if (!cur || !cur.length) return prev;
+      const unreadIds = new Set(unread.map((u) => u.id));
       return {
         ...prev,
-        [targetUid]: list.map((m) =>
-          m.senderUid !== user.uid
+        [targetUid]: cur.map((m) =>
+          unreadIds.has(m.id)
             ? isCoachNow
               ? { ...m, readByCoach: true }
               : { ...m, readByAthlete: true }
@@ -1341,7 +1445,9 @@ function MainApp() {
       setNotificationsSheetOpen(false);
       setNotifBanner(null);
       setChatMessagesByUid({});
-      setChatError('');
+      setChatPendingByUid({});
+      setChatListenError('');
+      setChatSendError('');
       setRestTimer(null);
       handledRestEndRef.current = null;
       setIntervalRunner(null);
@@ -4862,9 +4968,92 @@ function MainApp() {
     return 'Tu entrenador';
   }, [myDoc.coaches, myDoc.cn]);
 
-  const activeChatMessages = activeChatTargetUid
-    ? chatMessagesByUid[activeChatTargetUid] || []
-    : [];
+  const activeChatMessages = useMemo(() => {
+    if (!activeChatTargetUid) return [];
+    const serverList = chatMessagesByUid[activeChatTargetUid] || [];
+    const pendingList = chatPendingByUid[activeChatTargetUid] || [];
+    if (!pendingList.length) return serverList;
+    const seen = new Set(serverList.map((m) => m.id));
+    const extras = pendingList.filter((m) => !seen.has(m.id));
+    if (!extras.length) return serverList;
+    return [...serverList, ...extras].sort(
+      (a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id)
+    );
+  }, [activeChatTargetUid, chatMessagesByUid, chatPendingByUid]);
+
+  const activeChatError = chatListenError || chatSendError;
+
+  // Automatically re-attach chat listener if previously detached due to transient/rules error when user opens Chat
+  useEffect(() => {
+    if (S.view === 'chat' && me && activeChatTargetUid && !chatUnsubsRef.current[activeChatTargetUid]) {
+      attachChatListener(activeChatTargetUid, authEpochRef.current, isCoach);
+    }
+  }, [S.view, me, activeChatTargetUid, isCoach, attachChatListener]);
+
+  const handleSelectChatAthlete = useCallback(
+    (name: string) => {
+      updateState((prev) => ({ ...prev, user: name, pm: 0 }));
+    },
+    [updateState]
+  );
+
+  const handleSendActiveChatMessage = useCallback(
+    async (text: string) => {
+      if (!activeChatTargetUid) return;
+      if (!chatUnsubsRef.current[activeChatTargetUid]) {
+        attachChatListener(activeChatTargetUid, authEpochRef.current, isCoach);
+      }
+      await postChatMessage(activeChatTargetUid, { kind: 'text', text });
+    },
+    [activeChatTargetUid, attachChatListener, isCoach, postChatMessage]
+  );
+
+  const handleRetryActiveChatMessage = useCallback(
+    (msg: ChatMessage) => {
+      if (!activeChatTargetUid) return;
+      if (!chatUnsubsRef.current[activeChatTargetUid]) {
+        attachChatListener(activeChatTargetUid, authEpochRef.current, isCoach);
+      }
+      void postChatMessage(activeChatTargetUid, {
+        kind: 'text',
+        text: msg.text,
+        retryMsgId: msg.id,
+      }).catch(() => {});
+    },
+    [activeChatTargetUid, attachChatListener, isCoach, postChatMessage]
+  );
+
+  const handleReconnectChat = useCallback(() => {
+    if (!activeChatTargetUid) return;
+    const unsub = chatUnsubsRef.current[activeChatTargetUid];
+    if (unsub) {
+      try {
+        unsub();
+      } catch {
+        // ignore
+      }
+      delete chatUnsubsRef.current[activeChatTargetUid];
+    }
+    setChatListenError('');
+    setChatSendError('');
+    attachChatListener(activeChatTargetUid, authEpochRef.current, isCoach);
+  }, [activeChatTargetUid, attachChatListener, isCoach]);
+
+  const handleMarkActiveChatRead = useCallback(() => {
+    if (activeChatTargetUid) handleMarkChatThreadRead(activeChatTargetUid);
+  }, [activeChatTargetUid, handleMarkChatThreadRead]);
+
+  const handleOpenChatSession = useCallback((sessionId: string) => {
+    setActiveSessionId(sessionId);
+  }, []);
+
+  const handleOpenChatCloud = useCallback(() => {
+    setCloudSheetOpen(true);
+  }, []);
+
+  const handleOpenChatNotifications = useCallback(() => {
+    setNotificationsSheetOpen(true);
+  }, []);
 
   // Automatic linked reminder notification for athlete's today/tomorrow next session
   useEffect(() => {
@@ -5154,20 +5343,15 @@ function MainApp() {
           hasLinkedCoach={(myDoc.coaches || []).length > 0}
           isCurrentAthleteLinked={isCoach ? Boolean(activeChatTargetUid) : (myDoc.coaches || []).length > 0}
           messages={activeChatMessages}
-          errorMsg={chatError}
-          onSelectAthlete={(name) =>
-            updateState((prev) => ({ ...prev, user: name, pm: 0 }))
-          }
-          onSendMessage={async (text) => {
-            if (!activeChatTargetUid) return;
-            await postChatMessage(activeChatTargetUid, { kind: 'text', text });
-          }}
-          onOpenSession={(sessionId) => setActiveSessionId(sessionId)}
-          onOpenCloud={() => setCloudSheetOpen(true)}
-          onOpenNotifications={() => setNotificationsSheetOpen(true)}
-          onMarkThreadRead={() => {
-            if (activeChatTargetUid) handleMarkChatThreadRead(activeChatTargetUid);
-          }}
+          errorMsg={activeChatError}
+          onSelectAthlete={handleSelectChatAthlete}
+          onSendMessage={handleSendActiveChatMessage}
+          onRetryMessage={handleRetryActiveChatMessage}
+          onReconnect={handleReconnectChat}
+          onOpenSession={handleOpenChatSession}
+          onOpenCloud={handleOpenChatCloud}
+          onOpenNotifications={handleOpenChatNotifications}
+          onMarkThreadRead={handleMarkActiveChatRead}
         />
       )}
 

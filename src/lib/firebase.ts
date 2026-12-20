@@ -4,7 +4,11 @@ import {
   doc,
   getDocFromServer,
   getFirestore,
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
   writeBatch,
+  type Firestore,
 } from 'firebase/firestore';
 import {
   deleteObject,
@@ -28,8 +32,20 @@ const firebaseConfig = {
 };
 
 const app = initializeApp(firebaseConfig);
-// Original trazikfit-5fafa uses the default Firestore database
-export const db = getFirestore(app);
+// Original trazikfit-5fafa uses the default Firestore database with persistent local cache for near-instant reads & queued offline writes
+function createFirestoreInstance(): Firestore {
+  try {
+    return initializeFirestore(app, {
+      localCache: persistentLocalCache({
+        tabManager: persistentMultipleTabManager(),
+      }),
+    });
+  } catch {
+    return getFirestore(app);
+  }
+}
+
+export const db = createFirestoreInstance();
 export const auth = getAuth(app);
 export const storage = getStorage(app);
 export const googleProvider = new GoogleAuthProvider();
@@ -113,6 +129,28 @@ export function friendlyFirestoreError(err: unknown): string {
     return 'Se alcanzó la cuota diaria gratuita de Firestore. Se restablecerá mañana.';
   }
   return code || msg || 'Error de conexión';
+}
+
+export function friendlyChatError(err: unknown): string {
+  const code = (err as { code?: string })?.code || '';
+  const msg = err instanceof Error ? err.message : String(err || '');
+  if (
+    code === 'permission-denied' ||
+    msg.includes('permission-denied') ||
+    msg.includes('Missing or insufficient permissions')
+  ) {
+    return 'Permiso denegado en Firestore para el chat. Asegúrate de publicar el archivo firestore.rules actualizado en Firebase Console y verificar tu correo.';
+  }
+  if (code === 'unavailable' || msg.includes('client is offline')) {
+    return 'Sin conexión temporal. Reintenta cuando vuelva la red.';
+  }
+  if (code === 'unauthenticated') {
+    return 'Tu sesión expiró. Vuelve a iniciar sesión para enviar mensajes.';
+  }
+  if (code === 'failed-precondition') {
+    return `Firestore requiere configuración adicional (${code}).`;
+  }
+  return friendlyFirestoreError(err);
 }
 
 export async function testConnection(): Promise<void> {
