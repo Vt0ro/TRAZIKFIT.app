@@ -14,7 +14,9 @@ import {
   doc,
   getDoc,
   getDocs,
+  limit,
   onSnapshot,
+  orderBy,
   query,
   runTransaction,
   setDoc,
@@ -118,6 +120,7 @@ import { PRView } from './views/PRView';
 import { buildIntervalPlan, IVDEF, IntervalsView } from './views/IntervalsView';
 import { ProfileView } from './views/ProfileView';
 import { AdminView } from './views/AdminView';
+import { ChatView } from './views/ChatView';
 import type {
   ActiveIntervalRunner,
   ActiveView,
@@ -125,6 +128,8 @@ import type {
   AppState,
   Block,
   BlockConfig,
+  ChatEventType,
+  ChatMessage,
   CircuitIntervalTarget,
   DayPlan,
   FinishWorkoutOverlayState,
@@ -163,6 +168,50 @@ function loadSavedRestTimer(): RestTimerState | null {
   } catch {
     return null;
   }
+}
+
+const VALID_CHAT_EVENTS = new Set<ChatEventType>([
+  'plan_edit',
+  'exercise_edit',
+  'session_done',
+  'session_edit',
+  'day_sync',
+  'weight_edit',
+]);
+
+function sanitizeMsgId(raw: string): string {
+  const cleaned = String(raw || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
+  return cleaned || `msg_${Date.now()}`;
+}
+
+function parseFirestoreChatMessage(
+  docId: string,
+  data: Record<string, unknown>
+): ChatMessage | null {
+  const text = typeof data.text === 'string' ? data.text.trim() : '';
+  if (!text) return null;
+  const rawRole = data.senderRole === 'coach' ? 'coach' : 'atleta';
+  const rawKind = data.kind === 'event' ? 'event' : 'text';
+  const rawEvt =
+    typeof data.eventType === 'string' && VALID_CHAT_EVENTS.has(data.eventType as ChatEventType)
+      ? (data.eventType as ChatEventType)
+      : undefined;
+  return {
+    id: typeof data.id === 'string' && data.id ? data.id : docId,
+    kind: rawKind,
+    senderUid: typeof data.senderUid === 'string' ? data.senderUid : '',
+    senderRole: rawRole,
+    senderName: typeof data.senderName === 'string' && data.senderName ? data.senderName : rawRole === 'coach' ? 'Entrenador' : 'Atleta',
+    text,
+    createdAt: Number(data.createdAt || 0),
+    ...(rawEvt ? { eventType: rawEvt } : {}),
+    ...(typeof data.sessionId === 'string' && data.sessionId ? { sessionId: data.sessionId } : {}),
+    ...(typeof data.sessionDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(data.sessionDate)
+      ? { sessionDate: data.sessionDate }
+      : {}),
+    readByCoach: data.readByCoach === true,
+    readByAthlete: data.readByAthlete === true,
+  };
 }
 
 function encodeBlockForFirestore(b: Block): Record<string, unknown> {
@@ -552,6 +601,8 @@ function MainApp() {
     getNotificationPermission()
   );
   const [notifBanner, setNotifBanner] = useState<AppNotification | null>(null);
+  const [chatMessagesByUid, setChatMessagesByUid] = useState<Record<string, ChatMessage[]>>({});
+  const [chatError, setChatError] = useState('');
 
   // Live timers state
   const [restTimer, setRestTimer] = useState<RestTimerState | null>(() => loadSavedRestTimer());
@@ -576,6 +627,9 @@ function MainApp() {
 
   const cloudUnsubsRef = useRef<Unsubscribe[]>([]);
   const studentUnsubsRef = useRef<Record<string, Unsubscribe>>({});
+  const chatUnsubsRef = useRef<Record<string, Unsubscribe>>({});
+  const chatEventThrottleRef = useRef<Record<string, number>>({});
+  const lastSpecificPlanEventRef = useRef<Record<string, number>>({});
   const lastPushedSessionsRef = useRef<Map<string, string>>(new Map());
   const lastPushedMetaRef = useRef<string>('');
   const lastPushedPlansRef = useRef<Record<string, string>>({});
@@ -750,13 +804,194 @@ function MainApp() {
           : prev
       );
     }
-    if (item.sessionId) {
+    if (item.kind === 'chat_message') {
+      setS((prev) => ({ ...prev, view: 'chat' }));
+    } else if (item.sessionId) {
       setActiveSessionId(item.sessionId);
     } else if (item.date) {
       setS((prev) => ({ ...prev, view: 'month', anchor: item.date! }));
     } else if (item.kind === 'plan_change') {
       setS((prev) => ({ ...prev, view: 'plan' }));
     }
+  }, []);
+
+  const postChatMessage = useCallback(
+    async (
+      targetUid: string,
+      params: {
+        kind: 'text' | 'event';
+        text: string;
+        eventType?: ChatEventType;
+        sessionId?: string;
+        sessionDate?: string;
+      },
+      options?: { silentError?: boolean }
+    ) => {
+      const user = meRef.current;
+      if (!user || !user.emailVerified || !targetUid) return;
+      const cleanText = params.text.trim().slice(0, 1500);
+      if (!cleanText) return;
+      const isCoachSender = stateRef.current.role === 'coach';
+      const senderRole: 'coach' | 'atleta' = isCoachSender ? 'coach' : 'atleta';
+      const fallbackName = isCoachSender
+        ? cleanName(user.displayName || '') || (user.email || '').split('@')[0] || 'Entrenador'
+        : athleteNameRef.current || stateRef.current.user || cleanName(user.displayName || '') || 'Atleta';
+      const msgId = sanitizeMsgId(`msg_${Date.now()}_${uid()}`);
+      const safeSessionDate =
+        params.sessionDate && /^\d{4}-\d{2}-\d{2}$/.test(params.sessionDate)
+          ? params.sessionDate
+          : undefined;
+      const payload = stripUndefined({
+        id: msgId,
+        kind: params.kind,
+        senderUid: user.uid,
+        senderRole,
+        senderName: fallbackName.slice(0, 80),
+        text: cleanText,
+        createdAt: Date.now(),
+        ...(params.eventType ? { eventType: params.eventType } : {}),
+        ...(params.sessionId ? { sessionId: String(params.sessionId).slice(0, 128) } : {}),
+        ...(safeSessionDate ? { sessionDate: safeSessionDate } : {}),
+        readByCoach: isCoachSender,
+        readByAthlete: !isCoachSender,
+      });
+      try {
+        await setDoc(doc(db, 'users', targetUid, 'messages', msgId), payload);
+        if (!options?.silentError) setChatError('');
+      } catch (err) {
+        if (!options?.silentError) {
+          setChatError(friendlyFirestoreError(err));
+          throw err;
+        }
+      }
+    },
+    []
+  );
+
+  const attachChatListener = useCallback(
+    (targetUid: string, myEpoch: number, isCoachView: boolean) => {
+      if (!targetUid || chatUnsubsRef.current[targetUid]) return;
+      const q = query(
+        collection(db, 'users', targetUid, 'messages'),
+        orderBy('createdAt', 'desc'),
+        limit(150)
+      );
+      chatUnsubsRef.current[targetUid] = onSnapshot(
+        q,
+        (snap) => {
+          if (authEpochRef.current !== myEpoch) return;
+          const items: ChatMessage[] = [];
+          snap.forEach((d) => {
+            const parsed = parseFirestoreChatMessage(
+              d.id,
+              d.data() as Record<string, unknown>
+            );
+            if (parsed) items.push(parsed);
+          });
+          items.sort((a, b) => a.createdAt - b.createdAt);
+          setChatMessagesByUid((prev) => ({ ...prev, [targetUid]: items }));
+          setChatError('');
+
+          const user = meRef.current;
+          if (!user || snap.metadata.hasPendingWrites) return;
+          const wm = notifWmRef.current;
+          const baselines = wm.chatBaselines || (wm.chatBaselines = {});
+          const lastTsMap = wm.lastChatTsByUid || (wm.lastChatTsByUid = {});
+          const isInit = Boolean(baselines[targetUid]);
+          let maxTs = lastTsMap[targetUid] || 0;
+          const liveAthName = isCoachView
+            ? studentNameByUidRef.current[targetUid] || ''
+            : '';
+
+          items.forEach((msg) => {
+            if (msg.createdAt > maxTs) {
+              if (isInit && msg.senderUid && msg.senderUid !== user.uid) {
+                const curS = stateRef.current;
+                const isViewingThisThread =
+                  curS.view === 'chat' &&
+                  (!isCoachView || (Boolean(liveAthName) && curS.user === liveAthName));
+                // Coach session_done notification is already emitted by student session listener to prevent duplicates
+                const skipCoachDupDone =
+                  isCoachView && msg.kind === 'event' && msg.eventType === 'session_done';
+                if (!isViewingThisThread && !skipCoachDupDone) {
+                  if (msg.kind === 'event') {
+                    pushNotification(user.uid, {
+                      kind: 'plan_change',
+                      title:
+                        msg.eventType === 'weight_edit'
+                          ? 'Pesos actualizados'
+                          : msg.eventType === 'day_sync'
+                          ? 'Día actualizado'
+                          : 'Actualización en tu plan',
+                      body: msg.text,
+                      sessionId: msg.sessionId,
+                      date: msg.sessionDate,
+                      ...(isCoachView && liveAthName ? { athleteName: liveAthName } : {}),
+                    });
+                  } else {
+                    pushNotification(user.uid, {
+                      kind: 'chat_message',
+                      title: isCoachView
+                        ? `Mensaje de ${liveAthName || msg.senderName}`
+                        : `Mensaje de ${msg.senderName || 'tu entrenador'}`,
+                      body: msg.text,
+                      ...(isCoachView && liveAthName ? { athleteName: liveAthName } : {}),
+                    });
+                  }
+                }
+              }
+              maxTs = msg.createdAt;
+            }
+          });
+
+          if (!isInit) {
+            baselines[targetUid] = true;
+          }
+          lastTsMap[targetUid] = maxTs;
+          saveNotificationWatermark(user.uid, wm);
+        },
+        (err) => {
+          if (authEpochRef.current !== myEpoch) return;
+          const code = (err as { code?: string })?.code || '';
+          if (code === 'permission-denied') {
+            setChatError(
+              'El chat aún no está habilitado en las reglas de Firestore. Actualiza firestore.rules en Firebase Console.'
+            );
+          } else {
+            setChatError(friendlyFirestoreError(err));
+          }
+        }
+      );
+    },
+    [pushNotification]
+  );
+
+  const handleMarkChatThreadRead = useCallback((targetUid: string) => {
+    const user = meRef.current;
+    if (!user || !user.emailVerified || !targetUid) return;
+    const isCoachNow = stateRef.current.role === 'coach';
+    setChatMessagesByUid((prev) => {
+      const list = prev[targetUid];
+      if (!list || !list.length) return prev;
+      const unread = list.filter((m) =>
+        m.senderUid !== user.uid && (isCoachNow ? !m.readByCoach : !m.readByAthlete)
+      );
+      if (!unread.length) return prev;
+      unread.forEach((m) => {
+        const fieldPatch = isCoachNow ? { readByCoach: true } : { readByAthlete: true };
+        void updateDoc(doc(db, 'users', targetUid, 'messages', m.id), fieldPatch).catch(() => {});
+      });
+      return {
+        ...prev,
+        [targetUid]: list.map((m) =>
+          m.senderUid !== user.uid
+            ? isCoachNow
+              ? { ...m, readByCoach: true }
+              : { ...m, readByAthlete: true }
+            : m
+        ),
+      };
+    });
   }, []);
 
   // Auto-mark linked circuit exercises done when a linked circuit interval run finishes
@@ -920,6 +1155,23 @@ function MainApp() {
               })
             );
             lastPushedPlansRef.current[ath] = serialized;
+            const lastSpecific = lastSpecificPlanEventRef.current[stuUid] || 0;
+            if (Date.now() - lastSpecific > 4000) {
+              const throttleKey = `plan:${stuUid}`;
+              const prevEvt = chatEventThrottleRef.current[throttleKey] || 0;
+              if (Date.now() - prevEvt > 8000) {
+                chatEventThrottleRef.current[throttleKey] = Date.now();
+                void postChatMessage(
+                  stuUid,
+                  {
+                    kind: 'event',
+                    eventType: 'exercise_edit',
+                    text: 'Editó ejercicios o detalles en tu planificación',
+                  },
+                  { silentError: true }
+                );
+              }
+            }
           }
         }
       }
@@ -952,6 +1204,29 @@ function MainApp() {
         if (lastPushedSessionsRef.current.get(key) !== sig) {
           await setDoc(doc(db, 'users', targetUid, 'sessions', safeSid), payload);
           lastPushedSessionsRef.current.set(key, sig);
+          if (
+            isTrainer &&
+            linkedUid &&
+            sessionForTarget.updatedBy === 'coach' &&
+            !isSessionCompleted(sessionForTarget)
+          ) {
+            const lastSpecific = lastSpecificPlanEventRef.current[linkedUid] || 0;
+            const prevSessEvt = chatEventThrottleRef.current[`sess:${key}`] || 0;
+            if (Date.now() - lastSpecific > 4000 && Date.now() - prevSessEvt > 10000) {
+              chatEventThrottleRef.current[`sess:${key}`] = Date.now();
+              void postChatMessage(
+                linkedUid,
+                {
+                  kind: 'event',
+                  eventType: 'exercise_edit',
+                  text: `Editó la sesión ${sessionForTarget.name || 'Entrenamiento'} (${fdateShort(sessionForTarget.date)})`,
+                  sessionId: sessionForTarget.id,
+                  sessionDate: sessionForTarget.date,
+                },
+                { silentError: true }
+              );
+            }
+          }
         }
       }
 
@@ -1029,6 +1304,8 @@ function MainApp() {
     cloudUnsubsRef.current = [];
     Object.values(studentUnsubsRef.current).forEach((u) => u());
     studentUnsubsRef.current = {};
+    Object.values(chatUnsubsRef.current).forEach((u) => u());
+    chatUnsubsRef.current = {};
   }, []);
 
   const clearAccountState = useCallback(
@@ -1042,6 +1319,8 @@ function MainApp() {
       lastPushedSessionsRef.current = new Map();
       lastPushedMetaRef.current = '';
       lastPushedPlansRef.current = {};
+      chatEventThrottleRef.current = {};
+      lastSpecificPlanEventRef.current = {};
       athleteNameRef.current = '';
       studentNameByUidRef.current = {};
       autoAcceptSignupRef.current = false;
@@ -1061,6 +1340,8 @@ function MainApp() {
       setDeleteAthleteTarget(null);
       setNotificationsSheetOpen(false);
       setNotifBanner(null);
+      setChatMessagesByUid({});
+      setChatError('');
       setRestTimer(null);
       handledRestEndRef.current = null;
       setIntervalRunner(null);
@@ -1896,10 +2177,18 @@ function MainApp() {
                       buildFirestoreSessionSignature(rs)
                     );
                     const dirty = dirtyLocalById.get(safeSid);
-                    if (dirty && Number(dirty.ts || 0) > Number(rs.ts || 0)) {
+                    const normalizedRemote =
+                      isSessionCompleted(rs) && rs.tm?.st
+                        ? { ...rs, tm: { ...rs.tm, st: 0, acc: Math.max(rs.tm.acc || 0, rs.durationSec || 0) } }
+                        : rs;
+                    if (
+                      dirty &&
+                      !isSessionCompleted(normalizedRemote) &&
+                      Number(dirty.ts || 0) > Number(normalizedRemote.ts || 0)
+                    ) {
                       return dirty;
                     }
-                    return rs;
+                    return normalizedRemote;
                   });
                   dirtyLocalById.forEach((dirty, sid) => {
                     if (!mergedOwn.some((m) => sanitizeSessionId(m.id) === sid)) {
@@ -1951,10 +2240,18 @@ function MainApp() {
                     buildFirestoreSessionSignature(rs)
                   );
                   const dirty = dirtyOwnById.get(safeSid);
-                  if (dirty && Number(dirty.ts || 0) > Number(rs.ts || 0)) {
+                  const normalizedRemote =
+                    isSessionCompleted(rs) && rs.tm?.st
+                      ? { ...rs, tm: { ...rs.tm, st: 0, acc: Math.max(rs.tm.acc || 0, rs.durationSec || 0) } }
+                      : rs;
+                  if (
+                    dirty &&
+                    !isSessionCompleted(normalizedRemote) &&
+                    Number(dirty.ts || 0) > Number(normalizedRemote.ts || 0)
+                  ) {
                     return dirty;
                   }
-                  return rs;
+                  return normalizedRemote;
                 });
                 dirtyOwnById.forEach((dirty, sid) => {
                   if (!mergedOwnCoach.some((m) => sanitizeSessionId(m.id) === sid)) {
@@ -2032,6 +2329,11 @@ function MainApp() {
           }
         );
         cloudUnsubsRef.current.push(unsubOwnSessions);
+
+        // Private real-time chat thread for athlete account
+        if (!isCoachAccount) {
+          attachChatListener(user.uid, myEpoch, false);
+        }
 
         // 7. Trainer listeners (outgoing invites + linked students + student sessions)
         if (isCoachAccount) {
@@ -2189,10 +2491,18 @@ function MainApp() {
                             buildFirestoreSessionSignature(rs)
                           );
                           const dirty = dirtyLocalById.get(safeSid);
-                          if (dirty && Number(dirty.ts || 0) > Number(rs.ts || 0)) {
+                          const normalizedRemote =
+                            isSessionCompleted(rs) && rs.tm?.st
+                              ? { ...rs, tm: { ...rs.tm, st: 0, acc: Math.max(rs.tm.acc || 0, rs.durationSec || 0) } }
+                              : rs;
+                          if (
+                            dirty &&
+                            !isSessionCompleted(normalizedRemote) &&
+                            Number(dirty.ts || 0) > Number(normalizedRemote.ts || 0)
+                          ) {
                             return dirty;
                           }
-                          return rs;
+                          return normalizedRemote;
                         });
                         // Also preserve brand-new local sessions created for this athlete awaiting push
                         dirtyLocalById.forEach((dirty, sid) => {
@@ -2243,9 +2553,11 @@ function MainApp() {
                     }
                   );
                 }
+                // Attach private real-time chat listener for this linked student
+                attachChatListener(stuDoc.id, myEpoch, true);
               });
 
-              // Clean up unlinked student session listeners & orphaned local linked references
+              // Clean up unlinked student session/chat listeners & orphaned local linked references
               const activeIds = new Set(Object.values(nextLinked));
               for (const [stuId, unsub] of Object.entries(studentUnsubsRef.current)) {
                 if (!activeIds.has(stuId)) {
@@ -2257,6 +2569,18 @@ function MainApp() {
                       lastPushedSessionsRef.current.delete(key);
                     }
                   }
+                }
+              }
+              for (const [stuId, unsub] of Object.entries(chatUnsubsRef.current)) {
+                if (!activeIds.has(stuId)) {
+                  unsub();
+                  delete chatUnsubsRef.current[stuId];
+                  setChatMessagesByUid((prev) => {
+                    if (!(stuId in prev)) return prev;
+                    const next = { ...prev };
+                    delete next[stuId];
+                    return next;
+                  });
                 }
               }
 
@@ -2368,7 +2692,7 @@ function MainApp() {
   );
 
   const anyRunningSession = useMemo(
-    () => S.sessions.some((s) => Boolean(s.tm?.st)),
+    () => S.sessions.some((s) => Boolean(s.tm?.st) && !isSessionCompleted(s)),
     [S.sessions]
   );
 
@@ -2391,11 +2715,29 @@ function MainApp() {
           handledRestEndRef.current = curRest.end;
           if (curRest.phase === 'work') {
             const link = curRest.workLink;
+            const linkedSess = link
+              ? stateRef.current.sessions.find((sess) => sess.id === link.sid)
+              : null;
+            const linkedBlocked =
+              Boolean(finishBusyRef.current) ||
+              (linkedSess && isSessionCompleted(linkedSess)) ||
+              (link && finishingSessionIdRef.current === sanitizeSessionId(link.sid));
+            if (linkedBlocked) {
+              try {
+                localStorage.removeItem(REST_STORAGE_KEY);
+              } catch {
+                // ignore
+              }
+              lastRestTickSecRef.current = -1;
+              handledRestEndRef.current = null;
+              setRestTimer(null);
+              return;
+            }
             if (link) {
               setS((prev) => ({
                 ...prev,
                 sessions: prev.sessions.map((sess) => {
-                  if (sess.id !== link.sid) return sess;
+                  if (sess.id !== link.sid || isSessionCompleted(sess)) return sess;
                   const exs = [...sess.exercises];
                   const targetEx = exs[link.exIdx];
                   if (!targetEx || !targetEx.sets[link.setIdx]) return sess;
@@ -2534,18 +2876,89 @@ function MainApp() {
   const restMiniLeft = restTimer && !restTimer.done ? restLeft : null;
 
   const activeSessionMini = useMemo(() => {
-    const runningSess = S.sessions.find((s) => Boolean(s.tm?.st));
-    const target =
-      runningSess ||
-      (restMiniLeft !== null
-        ? activeSession ||
-          (lastActiveSessionId
-            ? S.sessions.find((s) => s.id === lastActiveSessionId) || null
-            : null)
-        : null);
+    const runningSess = S.sessions.find((s) => Boolean(s.tm?.st) && !isSessionCompleted(s));
+    const fallbackTarget =
+      activeSession && !isSessionCompleted(activeSession)
+        ? activeSession
+        : lastActiveSessionId
+        ? S.sessions.find((s) => s.id === lastActiveSessionId && !isSessionCompleted(s)) || null
+        : null;
+    const target = runningSess || (restMiniLeft !== null ? fallbackTarget : null);
     if (!target) return null;
     return { id: target.id, elapsed: tmEl(target) };
   }, [S.sessions, restMiniLeft, activeSession, lastActiveSessionId, nowTick]);
+
+  // Helper to immediately stop every workout / rest / interval timer (sync + localStorage)
+  const stopAllWorkoutTimers = useCallback((sessionId?: string) => {
+    lastRestTickSecRef.current = -1;
+    handledRestEndRef.current = null;
+    try {
+      localStorage.removeItem(REST_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+    setRestTimer(null);
+    setLastActiveSessionId(null);
+    releaseWakeLock();
+    if (sessionId) {
+      const now = Date.now();
+      setIntervalRunner((prev) => {
+        if (!prev) return null;
+        if (prev.circuit?.sessionId === sessionId) return null;
+        if (!prev.running) return prev;
+        const acc = prev.acc + (prev.st ? (now - prev.st) / 1000 : 0);
+        return { ...prev, acc, st: 0, running: false };
+      });
+      setLastCircuitTarget((prev) => (prev?.sessionId === sessionId ? null : prev));
+    }
+  }, []);
+
+  // Automatically kill timers if the active/linked session becomes completed (e.g., remote sync or all sets checked)
+  useEffect(() => {
+    if (S.role === 'coach') {
+      if (restTimer) {
+        try {
+          localStorage.removeItem(REST_STORAGE_KEY);
+        } catch {
+          // ignore
+        }
+        setRestTimer(null);
+      }
+      return;
+    }
+
+    const linkedSid = restTimer?.workLink?.sid;
+    const linkedSess = linkedSid ? S.sessions.find((s) => s.id === linkedSid) : null;
+    const activeDone = Boolean(activeSession && isSessionCompleted(activeSession));
+    const lastDone = Boolean(
+      lastActiveSessionId &&
+        S.sessions.some((s) => s.id === lastActiveSessionId && isSessionCompleted(s))
+    );
+
+    if (linkedSess && isSessionCompleted(linkedSess)) {
+      stopAllWorkoutTimers(linkedSess.id);
+      return;
+    }
+    if (restTimer && (activeDone || lastDone)) {
+      const sid = activeDone ? activeSession?.id : lastActiveSessionId || undefined;
+      stopAllWorkoutTimers(sid);
+    }
+    // Also freeze tm.st on any completed session that still carries a stray running timestamp
+    if (S.sessions.some((s) => isSessionCompleted(s) && Boolean(s.tm?.st))) {
+      setS((prev) => {
+        let changed = false;
+        const nextSessions = prev.sessions.map((s) => {
+          if (isSessionCompleted(s) && s.tm?.st) {
+            changed = true;
+            const frozenAcc = Math.max(s.tm.acc || 0, s.durationSec || 0);
+            return { ...s, tm: { ...s.tm, st: 0, acc: frozenAcc } };
+          }
+          return s;
+        });
+        return changed ? markRemoteState({ ...prev, sessions: nextSessions }) : prev;
+      });
+    }
+  }, [S.role, S.sessions, activeSession, lastActiveSessionId, restTimer, stopAllWorkoutTimers, markRemoteState]);
 
   // Auth Handlers
   const handleGoogleLogin = async (signupName?: string) => {
@@ -2942,6 +3355,16 @@ function MainApp() {
           studentUnsubsRef.current[stuUid]();
           delete studentUnsubsRef.current[stuUid];
         }
+        if (chatUnsubsRef.current[stuUid]) {
+          chatUnsubsRef.current[stuUid]();
+          delete chatUnsubsRef.current[stuUid];
+        }
+        setChatMessagesByUid((prev) => {
+          if (!(stuUid in prev)) return prev;
+          const next = { ...prev };
+          delete next[stuUid];
+          return next;
+        });
         delete studentNameByUidRef.current[stuUid];
 
         for (const sid of allIds) {
@@ -3268,9 +3691,23 @@ function MainApp() {
                 );
               }
             }
+            const frozenDuration = Math.max(
+              liveParsed.durationSec || 0,
+              liveParsed.tm?.acc || 0,
+              durationSec
+            );
+            const frozenCompleted: TrainingSession = {
+              ...liveParsed,
+              tm: {
+                ...(liveParsed.tm || { st: 0, acc: frozenDuration }),
+                st: 0,
+                acc: frozenDuration,
+              },
+              durationSec: liveParsed.durationSec ?? frozenDuration,
+            };
             return {
               alreadyCompleted: true,
-              sessionToApply: liveParsed,
+              sessionToApply: frozenCompleted,
               newlyUnlocked: [],
               totalWorkouts: currentAch?.countedSessionIds?.length || 0,
               ...(hasAthleteAccount && currentAch ? { nextAchievements: currentAch } : {}),
@@ -3361,8 +3798,29 @@ function MainApp() {
 
       finishingSessionIdRef.current = null;
       finishBusyRef.current = false;
+      stopAllWorkoutTimers(baseSession.id);
       setActiveSessionId(null);
       playActionCue('save');
+      if (
+        !isTrainer &&
+        !txOutcome.alreadyCompleted &&
+        meRef.current?.uid &&
+        meRef.current.emailVerified &&
+        (myDocRef.current.coaches || []).length > 0
+      ) {
+        // Post completion event WITHOUT elapsed workout duration so coach never sees athlete timer
+        void postChatMessage(
+          meRef.current.uid,
+          {
+            kind: 'event',
+            eventType: 'session_done',
+            text: `Finalizó su entrenamiento: ${baseSession.name || 'Sesión'} (${fdateShort(baseSession.date)})`,
+            sessionId: baseSession.id,
+            sessionDate: baseSession.date,
+          },
+          { silentError: true }
+        );
+      }
       setFinishOverlay({
         phase: 'done',
         session: txOutcome.sessionToApply,
@@ -3429,22 +3887,7 @@ function MainApp() {
       }),
     }));
 
-    setRestTimer(null);
-    handledRestEndRef.current = null;
-    setLastActiveSessionId(null);
-    releaseWakeLock();
-    setIntervalRunner((prev) => {
-      if (!prev) return null;
-      if (prev.circuit?.sessionId === latest.id) {
-        return null;
-      }
-      if (!prev.running) return prev;
-      const acc = prev.acc + (prev.st ? (now - prev.st) / 1000 : 0);
-      return { ...prev, acc, st: 0, running: false };
-    });
-    if (lastCircuitTarget?.sessionId === latest.id) {
-      setLastCircuitTarget(null);
-    }
+    stopAllWorkoutTimers(latest.id);
 
     const isTrainer = roleRef.current.role === 'trainer' || curState.role === 'coach';
     setFinishOverlay({
@@ -3519,6 +3962,7 @@ function MainApp() {
         return {
           ...rest,
           status: 'pending',
+          ...(s.tm ? { tm: { ...s.tm, st: 0 } } : {}),
           exercises: s.exercises.map((e) => ({
             ...e,
             sets: e.sets.map((st) => ({ ...st, done: false })),
@@ -3761,6 +4205,214 @@ function MainApp() {
     });
     playActionCue('save');
     showToast('Plan aplicado al calendario');
+    if (author === 'coach') {
+      const stuUid = stateRef.current.linked?.[S.user];
+      if (stuUid) {
+        lastSpecificPlanEventRef.current[stuUid] = Date.now();
+        void postChatMessage(
+          stuUid,
+          {
+            kind: 'event',
+            eventType: 'plan_edit',
+            text: `Aplicó el plan "${M.n}" al calendario (${weeks} ${weeks === 1 ? 'semana' : 'semanas'} desde ${fdateShort(startDate)})`,
+            sessionDate: startDate,
+          },
+          { silentError: true }
+        );
+      }
+    }
+  };
+
+  const handleBulkUpdateProgramWeights = (
+    scope: 'month' | 'all',
+    updatesByNormalizedName: Record<string, string>,
+    syncCalendar: boolean
+  ) => {
+    const cur = stateRef.current;
+    if (cur.role !== 'coach') return;
+    const entries = Object.entries(updatesByNormalizedName);
+    if (!entries.length) {
+      showToast('No hay cambios de peso para guardar');
+      return;
+    }
+    const prevPlans = cur.plans[cur.user] || [];
+    const activeIdx = prevPlans[cur.pm] ? cur.pm : 0;
+    const activeMonth = prevPlans[activeIdx];
+    if (scope === 'month' && !activeMonth) return;
+
+    const now = Date.now();
+    const activeMonthId = activeMonth?.id;
+    const activeMonthName = activeMonth?.n;
+    let updatedExCount = 0;
+    let updatedSessionCount = 0;
+
+    const nextPlans = prevPlans.map((m, mi) => {
+      if (scope === 'month' && mi !== activeIdx) return m;
+      return {
+        ...m,
+        d: m.d.map((d) => ({
+          ...d,
+          b: d.b.map((b) => {
+            const nextEx = b[1].map((x) => {
+              const key = nz(x.n);
+              if (!Object.prototype.hasOwnProperty.call(updatesByNormalizedName, key)) return x;
+              const rawVal = updatesByNormalizedName[key].trim();
+              if (String(x.kg ?? '').trim() !== rawVal) {
+                updatedExCount++;
+                return { ...x, kg: rawVal === '' ? '' : rawVal };
+              }
+              return x;
+            });
+            return [b[0], nextEx, ...(b[2] ? [b[2]] : [])] as Block;
+          }),
+        })),
+      };
+    });
+
+    const nextSessions = syncCalendar
+      ? cur.sessions.map((s) => {
+          if (s.user !== cur.user || s.sport !== cur.sport) return s;
+          if (isSessionCompleted(s)) return s;
+          if (scope === 'month') {
+            const belongsToMonth =
+              (activeMonthId && s.mid === activeMonthId) ||
+              Boolean(activeMonthName && s.name?.startsWith(`${activeMonthName} · `));
+            if (!belongsToMonth) return s;
+          }
+          let sessionChanged = false;
+          const nextExercises = s.exercises.map((e) => {
+            const key = nz(e.name);
+            if (!Object.prototype.hasOwnProperty.call(updatesByNormalizedName, key)) return e;
+            const rawVal = updatesByNormalizedName[key].trim();
+            const numVal = rawVal === '' ? '' : parseFloat(rawVal);
+            const targetKg =
+              numVal === '' || !Number.isFinite(numVal) ? '' : numVal;
+            const setsChanged = e.sets.some((st) => String(st.a ?? '') !== String(targetKg));
+            if (!setsChanged) return e;
+            sessionChanged = true;
+            const baseTg = String(e.tg || '').replace(/\s*·\s*[\d.,]+\s*(kg|lb)$/i, '').trim();
+            const unit = e.u === 'lb' ? 'lb' : 'kg';
+            const nextTg =
+              targetKg !== '' && targetKg > 0
+                ? `${baseTg}${baseTg ? ' · ' : ''}${targetKg}${unit}`
+                : baseTg;
+            return {
+              ...e,
+              tg: nextTg,
+              sets: e.sets.map((st) => ({ ...st, a: targetKg })),
+            };
+          });
+          if (!sessionChanged) return s;
+          updatedSessionCount++;
+          return { ...s, exercises: nextExercises, ts: now, updatedBy: 'coach' as const };
+        })
+      : cur.sessions;
+
+    setS((prev) => ({
+      ...prev,
+      plans: { ...prev.plans, [cur.user]: nextPlans },
+      sessions: nextSessions,
+    }));
+
+    playActionCue('save');
+    if (syncCalendar) {
+      showToast(
+        updatedSessionCount > 0
+          ? `Pesos guardados · ${updatedSessionCount} sesión${updatedSessionCount === 1 ? '' : 'es'} pendiente${updatedSessionCount === 1 ? '' : 's'} actualizada${updatedSessionCount === 1 ? '' : 's'}`
+          : `Pesos guardados en el plan (${updatedExCount} ajuste${updatedExCount === 1 ? '' : 's'})`
+      );
+    } else {
+      showToast(`Pesos actualizados en el plan (${updatedExCount} ajuste${updatedExCount === 1 ? '' : 's'})`);
+    }
+    const stuUid = cur.linked?.[cur.user];
+    if (stuUid && (updatedExCount > 0 || updatedSessionCount > 0)) {
+      lastSpecificPlanEventRef.current[stuUid] = Date.now();
+      const scopeLabel = scope === 'month' ? activeMonthName || 'mes actual' : 'todo el programa';
+      void postChatMessage(
+        stuUid,
+        {
+          kind: 'event',
+          eventType: 'weight_edit',
+          text: `Actualizó pesos en ${scopeLabel} (${updatedExCount} ${updatedExCount === 1 ? 'ajuste' : 'ajustes'}${updatedSessionCount > 0 ? ` · ${updatedSessionCount} ${updatedSessionCount === 1 ? 'sesión' : 'sesiones'}` : ''})`,
+        },
+        { silentError: true }
+      );
+    }
+  };
+
+  const handleSyncDayToCalendar = (month: MonthPlan, dayIndex: number) => {
+    const cur = stateRef.current;
+    if (cur.role !== 'coach') return;
+    const day = month.d[dayIndex];
+    if (!day) return;
+
+    const now = Date.now();
+    const targetName = `${month.n} · ${day.n}${day.t ? ' · ' + day.t : ''}`;
+    const sameWeekdayCount = month.d.filter((d) => d.wd === day.wd).length;
+    const normalizedDayLabel = nz(day.n);
+
+    let updatedCount = 0;
+    let skippedInProgress = 0;
+
+    const nextSessions = cur.sessions.map((s) => {
+      if (s.user !== cur.user || s.sport !== cur.sport) return s;
+      if (isSessionCompleted(s)) return s;
+
+      const belongsToMonth =
+        (month.id && s.mid === month.id) ||
+        Boolean(s.name && s.name.startsWith(`${month.n} · `));
+      if (!belongsToMonth) return s;
+
+      const parts = String(s.name || '').split(' · ').map((p) => nz(p));
+      const matchesByName = parts.length >= 2 && parts[1] === normalizedDayLabel;
+      const matchesByWeekday =
+        !matchesByName &&
+        sameWeekdayCount === 1 &&
+        Boolean(s.date) &&
+        pd(s.date).getDay() === day.wd;
+
+      if (!matchesByName && !matchesByWeekday) return s;
+
+      if (s.tm?.st || (s.tm?.acc ?? 0) > 0) {
+        skippedInProgress++;
+        return s;
+      }
+
+      updatedCount++;
+      return {
+        ...s,
+        name: targetName,
+        mid: month.id,
+        exercises: exFrom(day),
+        ts: now,
+        updatedBy: 'coach' as const,
+      };
+    });
+
+    if (updatedCount > 0) {
+      setS((prev) => ({ ...prev, sessions: nextSessions }));
+      playActionCue('save');
+      showToast(
+        `${day.n} actualizado en ${updatedCount} sesión${updatedCount === 1 ? '' : 'es'} pendiente${updatedCount === 1 ? '' : 's'}${skippedInProgress > 0 ? ` (${skippedInProgress} en curso omitida)` : ''}`
+      );
+      const stuUid = cur.linked?.[cur.user];
+      if (stuUid) {
+        lastSpecificPlanEventRef.current[stuUid] = Date.now();
+        void postChatMessage(
+          stuUid,
+          {
+            kind: 'event',
+            eventType: 'day_sync',
+            text: `Actualizó "${day.n}" en ${updatedCount} ${updatedCount === 1 ? 'sesión pendiente' : 'sesiones pendientes'} del calendario`,
+          },
+          { silentError: true }
+        );
+      }
+    } else if (skippedInProgress > 0) {
+      showToast(`${day.n} tiene ${skippedInProgress} sesión en curso; no se modificó`);
+    } else {
+      showToast(`No hay sesiones pendientes de ${day.n} en el calendario`);
+    }
   };
 
   const handleSaveImportedMonths = (months: MonthPlan[], startToday: boolean) => {
@@ -3815,6 +4467,7 @@ function MainApp() {
   }, []);
 
   const handleTimerAction = (action: string) => {
+    if (stateRef.current.role === 'coach') return;
     unlockAudio();
     const now = Date.now();
 
@@ -3919,7 +4572,8 @@ function MainApp() {
     }
 
     // Session stopwatch actions (start / pause only; cannot reset to 0 or shift minutes)
-    if (!activeSessionId) return;
+    if (!activeSessionId || finishBusyRef.current) return;
+    if (activeSession && isSessionCompleted(activeSession)) return;
     if (action === 'go' && !activeSession?.tm?.st) playTimerStart();
     if (action === 'pa' && activeSession?.tm?.st) playTimerPause();
 
@@ -3941,32 +4595,42 @@ function MainApp() {
   };
 
   const handleAutoTimer = (s: TrainingSession, exerciseIndex: number) => {
+    if (stateRef.current.role === 'coach' || finishBusyRef.current) return;
+    const latest = stateRef.current.sessions.find((x) => x.id === s.id) || s;
+    if (isSessionCompleted(latest)) return;
+    if (finishingSessionIdRef.current === sanitizeSessionId(latest.id)) return;
     unlockAudio();
-    const restSec = pRest(s.exercises[exerciseIndex]?.rest);
+    const restSec = pRest(latest.exercises[exerciseIndex]?.rest);
     if (restSec > 0) {
       playTimerStart();
       startRestCountdown(restSec);
     }
-    if (!s.tm?.st && !(s.tm?.acc && s.tm.acc > 0)) {
+    if (!latest.tm?.st && !(latest.tm?.acc && latest.tm.acc > 0)) {
       const now = Date.now();
       setS((prev) => ({
         ...prev,
         sessions: prev.sessions.map((x) =>
-          x.id === s.id ? { ...x, tm: { st: now, acc: 0, auto: 1 } } : x
+          x.id === latest.id && !isSessionCompleted(x)
+            ? { ...x, tm: { st: now, acc: 0, auto: 1 } }
+            : x
         ),
       }));
     }
   };
 
   const handleStartWorkTimer = (s: TrainingSession, i: number, j: number) => {
-    const ex = s.exercises[i];
+    if (stateRef.current.role === 'coach' || finishBusyRef.current) return;
+    const latest = stateRef.current.sessions.find((x) => x.id === s.id) || s;
+    if (isSessionCompleted(latest)) return;
+    if (finishingSessionIdRef.current === sanitizeSessionId(latest.id)) return;
+    const ex = latest.exercises[i];
     if (!ex || ex.circ) return;
     const cur = restTimerRef.current;
     if (
       cur &&
       cur.phase === 'work' &&
       !cur.done &&
-      cur.workLink?.sid === s.id &&
+      cur.workLink?.sid === latest.id &&
       cur.workLink.exIdx === i &&
       cur.workLink.setIdx === j
     ) {
@@ -3991,13 +4655,15 @@ function MainApp() {
       phase: 'work',
       workLabel: ex.name,
       nextRestSec,
-      workLink: { sid: s.id, exIdx: i, setIdx: j, workSec },
+      workLink: { sid: latest.id, exIdx: i, setIdx: j, workSec },
     });
-    if (!s.tm?.st && !(s.tm?.acc && s.tm.acc > 0)) {
+    if (!latest.tm?.st && !(latest.tm?.acc && latest.tm.acc > 0)) {
       setS((prev) => ({
         ...prev,
         sessions: prev.sessions.map((x) =>
-          x.id === s.id ? { ...x, tm: { st: now, acc: 0, auto: 1 } } : x
+          x.id === latest.id && !isSessionCompleted(x)
+            ? { ...x, tm: { st: now, acc: 0, auto: 1 } }
+            : x
         ),
       }));
     }
@@ -4160,6 +4826,46 @@ function MainApp() {
     [notifications]
   );
 
+  const linkedAthletesWithUnread = useMemo(() => {
+    if (!isCoach || !me) return [];
+    return Object.entries(S.linked || {}).map(([name, stuUid]) => {
+      const list = chatMessagesByUid[stuUid] || [];
+      const unread = list.filter((m) => m.senderUid !== me.uid && !m.readByCoach).length;
+      return { name, uid: stuUid, unread };
+    });
+  }, [isCoach, me, S.linked, chatMessagesByUid]);
+
+  const unreadChatCount = useMemo(() => {
+    if (!me) return 0;
+    if (isCoach) {
+      return linkedAthletesWithUnread.reduce((acc, item) => acc + item.unread, 0);
+    }
+    const list = chatMessagesByUid[me.uid] || [];
+    return list.filter((m) => m.senderUid !== me.uid && !m.readByAthlete).length;
+  }, [isCoach, me, linkedAthletesWithUnread, chatMessagesByUid]);
+
+  const activeChatTargetUid = useMemo(() => {
+    if (!me) return '';
+    if (!isCoach) return me.uid;
+    return S.linked?.[S.user] || linkedAthletesWithUnread[0]?.uid || '';
+  }, [isCoach, me, S.linked, S.user, linkedAthletesWithUnread]);
+
+  const activeChatAthleteName = useMemo(() => {
+    if (!isCoach) return S.user;
+    if (S.linked?.[S.user]) return S.user;
+    return linkedAthletesWithUnread[0]?.name || S.user;
+  }, [isCoach, S.linked, S.user, linkedAthletesWithUnread]);
+
+  const activeChatCoachName = useMemo(() => {
+    const coachUid = (myDoc.coaches || [])[0];
+    if (coachUid && myDoc.cn?.[coachUid]) return myDoc.cn[coachUid];
+    return 'Tu entrenador';
+  }, [myDoc.coaches, myDoc.cn]);
+
+  const activeChatMessages = activeChatTargetUid
+    ? chatMessagesByUid[activeChatTargetUid] || []
+    : [];
+
   // Automatic linked reminder notification for athlete's today/tomorrow next session
   useEffect(() => {
     if (!me || !hasAppAccess || isCoach || !ready || S.notifEnabled === false) return;
@@ -4226,10 +4932,11 @@ function MainApp() {
         isAdmin={isAdmin}
         hasPendingInvites={invIn.length > 0}
         unreadNotifications={unreadNotifCount}
+        unreadChatCount={unreadChatCount}
         intervalMiniLeft={intervalMiniLeft}
-        restMiniLeft={restMiniLeft}
+        restMiniLeft={isCoach ? null : restMiniLeft}
         restMiniPhase={restTimer?.phase || 'rest'}
-        activeSessionMini={activeSessionMini}
+        activeSessionMini={isCoach ? null : activeSessionMini}
         onNavigate={(view: ActiveView) => {
           haptic('light');
           updateState((prev) => ({ ...prev, view }));
@@ -4292,6 +4999,8 @@ function MainApp() {
           onUploadAnnexImage={handleUploadAnnexImage}
           onDeleteMonth={handleDeleteMonth}
           onDeleteAnnex={handleDeleteAnnex}
+          onBulkUpdateWeights={isCoach ? handleBulkUpdateProgramWeights : undefined}
+          onSyncDayToCalendar={isCoach ? handleSyncDayToCalendar : undefined}
         />
       )}
 
@@ -4432,6 +5141,33 @@ function MainApp() {
           onAddAthlete={handleAddAthlete}
           onDeleteAthlete={handleRequestDeleteAthlete}
           onAuthorizeLegacyAchievements={!isCoach ? handleAuthorizeLegacyAchievements : undefined}
+        />
+      )}
+
+      {S.view === 'chat' && (
+        <ChatView
+          isCoach={isCoach}
+          myUid={me.uid}
+          activeAthlete={activeChatAthleteName}
+          linkedAthletes={linkedAthletesWithUnread}
+          coachName={activeChatCoachName}
+          hasLinkedCoach={(myDoc.coaches || []).length > 0}
+          isCurrentAthleteLinked={isCoach ? Boolean(activeChatTargetUid) : (myDoc.coaches || []).length > 0}
+          messages={activeChatMessages}
+          errorMsg={chatError}
+          onSelectAthlete={(name) =>
+            updateState((prev) => ({ ...prev, user: name, pm: 0 }))
+          }
+          onSendMessage={async (text) => {
+            if (!activeChatTargetUid) return;
+            await postChatMessage(activeChatTargetUid, { kind: 'text', text });
+          }}
+          onOpenSession={(sessionId) => setActiveSessionId(sessionId)}
+          onOpenCloud={() => setCloudSheetOpen(true)}
+          onOpenNotifications={() => setNotificationsSheetOpen(true)}
+          onMarkThreadRead={() => {
+            if (activeChatTargetUid) handleMarkChatThreadRead(activeChatTargetUid);
+          }}
         />
       )}
 

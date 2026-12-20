@@ -68,9 +68,11 @@ export function WorkoutFinishOverlay({
               <h2 className="font-display text-2xl font-extrabold tracking-tight text-[var(--tx)]">
                 Guardando tu entrenamiento…
               </h2>
-              <p className="text-sm text-[var(--mut)] tabular-nums">
-                Duración registrada: <b className="text-[var(--tx)]">{fm(state.durationSec)}</b>
-              </p>
+              {!state.isCoachView && (
+                <p className="text-sm text-[var(--mut)] tabular-nums">
+                  Duración registrada: <b className="text-[var(--tx)]">{fm(state.durationSec)}</b>
+                </p>
+              )}
             </div>
           </div>
         )}
@@ -92,9 +94,15 @@ export function WorkoutFinishOverlay({
                 No se pudo completar el guardado
               </h2>
               <p className="text-sm text-[var(--mut)] leading-relaxed">
-                Hubo un problema de conexión temporal. Tu tiempo de entrenamiento (
-                <b className="text-[var(--tx)] tabular-nums">{fm(state.durationSec)}</b>) sigue
-                guardado de forma segura para que puedas reintentarlo.
+                {state.isCoachView ? (
+                  'Hubo un problema de conexión temporal. No se perdió ningún dato para que puedas reintentarlo.'
+                ) : (
+                  <>
+                    Hubo un problema de conexión temporal. Tu tiempo de entrenamiento (
+                    <b className="text-[var(--tx)] tabular-nums">{fm(state.durationSec)}</b>) sigue
+                    guardado de forma segura para que puedas reintentarlo.
+                  </>
+                )}
               </p>
               {state.errorMsg && (
                 <p className="text-xs text-[var(--mut)]/80 pt-1">{state.errorMsg}</p>
@@ -159,8 +167,10 @@ export function WorkoutFinishOverlay({
                   <p className="text-sm text-[var(--mut)]">
                     {state.session.user} · {state.session.name || 'Sesión'}
                   </p>
-                  <p className="text-sm font-semibold text-emerald-400 tabular-nums pt-1">
-                    Tiempo total registrado: {fm(state.durationSec)}
+                  <p className="text-sm font-semibold text-emerald-400 pt-1">
+                    {state.alreadyCompleted
+                      ? 'Esta sesión ya estaba registrada como completada.'
+                      : 'Sesión guardada como completada.'}
                   </p>
                 </div>
               </>

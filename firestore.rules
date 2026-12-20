@@ -195,6 +195,23 @@ service cloud.firestore {
         && d.pinnedAt is number;
     }
 
+    function isValidChatMessage(d, mid) {
+      return d.keys().hasAll(['id', 'kind', 'senderUid', 'senderRole', 'senderName', 'text', 'createdAt'])
+        && d.keys().hasOnly(['id', 'kind', 'senderUid', 'senderRole', 'senderName', 'text', 'createdAt', 'eventType', 'sessionId', 'sessionDate', 'readByCoach', 'readByAthlete'])
+        && d.id is string && d.id == mid && d.id.size() <= 128
+        && d.kind in ['text', 'event']
+        && d.senderUid is string && d.senderUid == request.auth.uid
+        && d.senderRole in ['coach', 'atleta']
+        && d.senderName is string && d.senderName.size() <= 80
+        && d.text is string && d.text.size() >= 1 && d.text.size() <= 1500
+        && d.createdAt is number
+        && (!('eventType' in d) || d.eventType in ['plan_edit', 'exercise_edit', 'session_done', 'session_edit', 'day_sync', 'weight_edit'])
+        && (!('sessionId' in d) || (d.sessionId is string && d.sessionId.size() <= 128))
+        && (!('sessionDate' in d) || (d.sessionDate is string && d.sessionDate.size() == 10 && d.sessionDate.matches('^\\d{4}-\\d{2}-\\d{2}$')))
+        && (!('readByCoach' in d) || d.readByCoach is bool)
+        && (!('readByAthlete' in d) || d.readByAthlete is bool);
+    }
+
     // ---------- Users & Sessions ----------
     match /users/{uid} {
       allow get: if isSignedIn() && isValidId(uid) && (
@@ -245,6 +262,30 @@ service cloud.firestore {
         allow delete: if isVerified() && isValidId(uid) && isValidId(sid) && isTrainer() && (
           request.auth.uid == uid
           || linked(uid)
+        );
+      }
+
+      match /messages/{mid} {
+        allow get: if isSignedIn() && isValidId(uid) && isValidId(mid) && (
+          request.auth.uid == uid
+          || (isTrainer() && linked(uid))
+        );
+        allow list: if isSignedIn() && (
+          request.auth.uid == uid
+          || (isTrainer() && linked(uid))
+        );
+        allow create: if isVerified() && isValidId(uid) && isValidId(mid)
+          && isValidChatMessage(incoming(), mid) && (
+            (request.auth.uid == uid && incoming().senderRole == 'atleta')
+            || (isTrainer() && linked(uid) && incoming().senderRole == 'coach')
+          );
+        allow update: if isVerified() && isValidId(uid) && isValidId(mid) && (
+          (request.auth.uid == uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['readByAthlete'])
+            && incoming().readByAthlete is bool)
+          || (isTrainer() && linked(uid)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['readByCoach'])
+            && incoming().readByCoach is bool)
         );
       }
     }

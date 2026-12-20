@@ -246,6 +246,64 @@
         }
       },
       "required": ["to", "coachUid", "coachName", "ts"]
+    },
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "Private real-time chat message or automatic training event between an athlete and their linked trainer.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["text", "event"]
+        },
+        "senderUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "senderRole": {
+          "type": "string",
+          "enum": ["coach", "atleta"]
+        },
+        "senderName": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1500
+        },
+        "createdAt": {
+          "type": "number"
+        },
+        "eventType": {
+          "type": "string",
+          "enum": ["plan_edit", "exercise_edit", "session_done", "session_edit", "day_sync", "weight_edit"]
+        },
+        "sessionId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "sessionDate": {
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "maxLength": 10
+        },
+        "readByCoach": {
+          "type": "boolean"
+        },
+        "readByAthlete": {
+          "type": "boolean"
+        }
+      },
+      "required": ["id", "kind", "senderUid", "senderRole", "senderName", "text", "createdAt"]
     }
   },
   "firestore": {
@@ -272,6 +330,10 @@
     "/users/{uid}/sessions/{sessionId}": {
       "schema": { "$ref": "#/entities/TrainingSession" },
       "description": "Individual workout session logs belonging to a user."
+    },
+    "/users/{uid}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessage" },
+      "description": "Private coach-athlete chat messages and automatic training event entries."
     },
     "/invites/{inviteId}": {
       "schema": { "$ref": "#/entities/CoachInvite" },

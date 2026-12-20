@@ -199,17 +199,18 @@ export function AthleteWorkoutView({
 
   if (!session) return null;
 
+  const isCoach = S.role === 'coach';
   const s = session;
   const completed = isSessionCompleted(s);
   const workoutInProgress = isWorkoutInProgress(s);
   const snd = sound || DEFAULT_SOUND_SETTINGS;
-  const elapsed = tmEl(s);
-  const running = !!(s.tm && s.tm.st);
-  const restDone = !!(restTimer && restTimer.done);
-  const restPaused = !!(restTimer && restTimer.paused);
-  const isWorkPhase = Boolean(restTimer && restTimer.phase === 'work' && !restDone);
+  const elapsed = isCoach ? 0 : tmEl(s);
+  const running = !isCoach && !completed && !!(s.tm && s.tm.st);
+  const restDone = !isCoach && !!(restTimer && restTimer.done);
+  const restPaused = !isCoach && !!(restTimer && restTimer.paused);
+  const isWorkPhase = Boolean(!isCoach && restTimer && restTimer.phase === 'work' && !restDone);
   const restPct =
-    restTimer && !restDone ? Math.max(0, (restLeft / Math.max(1, restTimer.tot)) * 100) : 0;
+    !isCoach && restTimer && !restDone ? Math.max(0, (restLeft / Math.max(1, restTimer.tot)) * 100) : 0;
 
   const t = tot(S, s);
   const bw = bwFor(S, s);
@@ -399,19 +400,27 @@ export function AthleteWorkoutView({
           )}
         </div>
 
-        <input
-          type="text"
-          className="tf-input w-full min-w-0 px-3 py-2 text-xs"
-          placeholder="Comentarios y observaciones del ejercicio"
-          value={e.obs || ''}
-          onChange={(ev) =>
-            onUpdateSession((cur) => {
-              const exs = [...cur.exercises];
-              exs[i] = { ...exs[i], obs: ev.target.value };
-              return { ...cur, exercises: exs };
-            })
-          }
-        />
+        {isCoach ? (
+          <input
+            type="text"
+            className="tf-input w-full min-w-0 px-3 py-2 text-xs"
+            placeholder="Comentarios y observaciones del ejercicio"
+            value={e.obs || ''}
+            onChange={(ev) =>
+              onUpdateSession((cur) => {
+                const exs = [...cur.exercises];
+                exs[i] = { ...exs[i], obs: ev.target.value };
+                return { ...cur, exercises: exs };
+              })
+            }
+          />
+        ) : (
+          e.obs && (
+            <p className="rounded-xl border border-[var(--line)]/60 bg-[var(--surface-2)]/60 px-3 py-2 text-xs text-[var(--mut)] leading-relaxed">
+              {e.obs}
+            </p>
+          )
+        )}
 
         {exType !== 'res' && (
           <div className="flex flex-wrap gap-1.5">
@@ -603,7 +612,7 @@ export function AthleteWorkoutView({
                   )}
                   {!hideTimeColInCircuit && (
                     <td className="p-1 min-w-0">
-                      {isStandaloneTimed ? (
+                      {isStandaloneTimed && !isCoach ? (
                         <div className="flex items-center gap-1 min-w-0">
                           <input
                             type="text"
@@ -627,31 +636,33 @@ export function AthleteWorkoutView({
                               })
                             }
                           />
-                          <button
-                            type="button"
-                            onClick={() => {
-                              haptic('medium');
-                              onStartWorkTimer(s, i, j);
-                            }}
-                            aria-label={
-                              isWorkForSet
-                                ? restPaused
-                                  ? 'Reanudar tiempo de trabajo'
-                                  : 'Pausar tiempo de trabajo'
-                                : 'Iniciar tiempo de trabajo'
-                            }
-                            className={`tf-tap w-9 sm:w-10 h-10 sm:h-11 rounded-xl border flex items-center justify-center shrink-0 cursor-pointer ${
-                              isWorkForSet
-                                ? 'bg-emerald-500 border-emerald-400 text-slate-950 shadow-sm shadow-emerald-500/35'
-                                : 'border-emerald-500/45 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/25'
-                            }`}
-                          >
-                            {isWorkForSet && !restPaused ? (
-                              <Pause className="w-4 h-4" />
-                            ) : (
-                              <Play className="w-4 h-4" />
-                            )}
-                          </button>
+                          {!completed && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                haptic('medium');
+                                onStartWorkTimer(s, i, j);
+                              }}
+                              aria-label={
+                                isWorkForSet
+                                  ? restPaused
+                                    ? 'Reanudar tiempo de trabajo'
+                                    : 'Pausar tiempo de trabajo'
+                                  : 'Iniciar tiempo de trabajo'
+                              }
+                              className={`tf-tap w-9 sm:w-10 h-10 sm:h-11 rounded-xl border flex items-center justify-center shrink-0 cursor-pointer ${
+                                isWorkForSet
+                                  ? 'bg-emerald-500 border-emerald-400 text-slate-950 shadow-sm shadow-emerald-500/35'
+                                  : 'border-emerald-500/45 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/25'
+                              }`}
+                            >
+                              {isWorkForSet && !restPaused ? (
+                                <Pause className="w-4 h-4" />
+                              ) : (
+                                <Play className="w-4 h-4" />
+                              )}
+                            </button>
+                          )}
                         </div>
                       ) : (
                         <input
@@ -688,7 +699,7 @@ export function AthleteWorkoutView({
                           exs[i] = { ...exs[i], sets };
                           return { ...cur, exercises: exs };
                         });
-                        if (nextDone) {
+                        if (nextDone && !isCoach && !completed) {
                           onAutoTimer(s, i);
                         }
                       }}
@@ -807,7 +818,8 @@ export function AthleteWorkoutView({
             </div>
           </div>
 
-          {/* Always-Visible Sticky Session + Work/Rest Timer Bar */}
+          {/* Always-Visible Sticky Session + Work/Rest Timer Bar (Athlete only) */}
+          {!isCoach && (
           <div
             onClick={() => {
               haptic('light');
@@ -903,9 +915,10 @@ export function AthleteWorkoutView({
               />
             </div>
           </div>
+          )}
 
           {/* Expandable Work / Rest Timer Controls (never modifies session elapsed timer) */}
-          {timerExpanded && (
+          {!isCoach && timerExpanded && (
             <div className="tf-card p-3 space-y-2">
               <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--mut)] px-0.5">
                 <div className="min-w-0">
@@ -1237,7 +1250,7 @@ export function AthleteWorkoutView({
                   <div className="tf-card p-4 space-y-2.5">
                     <b className="text-sm text-[var(--ac2)] block">Resumen del entrenamiento</b>
                     <div className="flex flex-wrap gap-4">
-                      {elapsed > 0 && (
+                      {!isCoach && elapsed > 0 && (
                         <div className="text-xs text-[var(--mut)]">
                           <b className="block text-lg text-[var(--tx)] tabular-nums">
                             {fm(elapsed)}
@@ -1455,7 +1468,9 @@ export function AthleteWorkoutView({
                       </button>
                       {!workoutInProgress && (
                         <p className="text-center text-xs text-[var(--mut)]">
-                          Inicia el cronómetro de la sesión para poder finalizar el entrenamiento.
+                          {isCoach
+                            ? 'El entrenado aún no inicia esta sesión.'
+                            : 'Inicia el cronómetro de la sesión para poder finalizar el entrenamiento.'}
                         </p>
                       )}
                     </div>

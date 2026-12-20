@@ -245,7 +245,18 @@ export function pRest(v: string | undefined): number {
 }
 
 export function tmEl(s: TrainingSession | null): number {
-  const t = s && s.tm;
+  if (!s) return 0;
+  const isCompleted =
+    s.status === 'completed' || Boolean(s.completedAt) || Boolean(s.finishedAt);
+  const t = s.tm;
+  if (isCompleted) {
+    const saved =
+      typeof s.durationSec === 'number' && Number.isFinite(s.durationSec) && s.durationSec > 0
+        ? s.durationSec
+        : 0;
+    const acc = t && Number.isFinite(t.acc) && t.acc > 0 ? t.acc : 0;
+    return Math.max(saved, acc);
+  }
   const v = t ? (t.acc || 0) + (t.st ? (Date.now() - t.st) / 1000 : 0) : 0;
   return Number.isFinite(v) && v > 0 ? v : 0;
 }
@@ -722,7 +733,7 @@ export function normalizeState(raw: Partial<AppState>): AppState {
 
   base.sport = 'Gimnasio';
   if (
-    !['month', 'week', 'year', 'plan', 'prog', 'team', 'pr', 'perfil', 'int', 'admin'].includes(
+    !['month', 'week', 'year', 'plan', 'prog', 'team', 'pr', 'perfil', 'int', 'chat', 'admin'].includes(
       base.view
     ) ||
     (base.role === 'atleta' && base.view === 'team')

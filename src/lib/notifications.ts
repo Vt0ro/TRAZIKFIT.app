@@ -16,6 +16,8 @@ export interface NotificationWatermark {
   studentBaselines?: Record<string, boolean>;
   finishedByAth?: Record<string, number>;
   lastNextReminder?: string;
+  chatBaselines?: Record<string, boolean>;
+  lastChatTsByUid?: Record<string, number>;
 }
 
 export function getNotificationPermission(): NotifPermissionState {

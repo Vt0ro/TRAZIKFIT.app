@@ -95,17 +95,18 @@ export function SessionSheet({
   if (!session) return null;
   const snd = sound || DEFAULT_SOUND_SETTINGS;
 
+  const isCoach = S.role === 'coach';
   const s = session;
   const completed = isSessionCompleted(s);
   const workoutInProgress = isWorkoutInProgress(s);
-  const elapsed = tmEl(s);
-  const running = !!(s.tm && s.tm.st);
+  const elapsed = isCoach ? 0 : tmEl(s);
+  const running = !isCoach && !completed && !!(s.tm && s.tm.st);
   const zero = !s.tm || (!s.tm.st && !(s.tm.acc > 0));
-  const restDone = !!(restTimer && restTimer.done);
-  const restPaused = !!(restTimer && restTimer.paused);
-  const isWorkPhase = Boolean(restTimer && restTimer.phase === 'work' && !restDone);
+  const restDone = !isCoach && !!(restTimer && restTimer.done);
+  const restPaused = !isCoach && !!(restTimer && restTimer.paused);
+  const isWorkPhase = Boolean(!isCoach && restTimer && restTimer.phase === 'work' && !restDone);
   const restPct =
-    restTimer && !restDone ? Math.max(0, (restLeft / Math.max(1, restTimer.tot)) * 100) : 0;
+    !isCoach && restTimer && !restDone ? Math.max(0, (restLeft / Math.max(1, restTimer.tot)) * 100) : 0;
 
   const t = tot(S, s);
   const bw = bwFor(S, s);
@@ -141,7 +142,8 @@ export function SessionSheet({
   return (
     <BottomSheet open={!!session} onClose={onClose} os={os} maxWidthClass="max-w-2xl">
       <div className="space-y-4">
-        {/* Sticky Session + Work/Rest Timer Bar */}
+        {/* Sticky Session + Work/Rest Timer Bar (Athlete only) */}
+        {!isCoach && (
         <div
           className={`sticky -top-2 z-20 -mx-4 px-4 py-2.5 backdrop-blur-md border-b ${
             isWorkPhase
@@ -231,9 +233,10 @@ export function SessionSheet({
             />
           </div>
         </div>
+        )}
 
         {/* Expanded Timer Panel */}
-        {timerExpanded && (
+        {!isCoach && timerExpanded && (
           <div className="tf-card p-4 text-center space-y-3">
             <small
               className={`block text-xs tracking-wider font-semibold ${
@@ -672,19 +675,27 @@ export function SessionSheet({
                     </div>
                   )}
 
-                  <input
-                    type="text"
-                    className="tf-input w-full px-3 py-1.5 text-xs"
-                    placeholder="Comentarios y observaciones del ejercicio"
-                    value={e.obs || ''}
-                    onChange={(ev) =>
-                      onUpdateSession((cur) => {
-                        const exs = [...cur.exercises];
-                        exs[i] = { ...exs[i], obs: ev.target.value };
-                        return { ...cur, exercises: exs };
-                      })
-                    }
-                  />
+                  {isCoach ? (
+                    <input
+                      type="text"
+                      className="tf-input w-full px-3 py-1.5 text-xs"
+                      placeholder="Comentarios y observaciones del ejercicio"
+                      value={e.obs || ''}
+                      onChange={(ev) =>
+                        onUpdateSession((cur) => {
+                          const exs = [...cur.exercises];
+                          exs[i] = { ...exs[i], obs: ev.target.value };
+                          return { ...cur, exercises: exs };
+                        })
+                      }
+                    />
+                  ) : (
+                    e.obs && (
+                      <p className="rounded-lg border border-[var(--line)]/60 bg-[var(--surface-2)]/60 px-3 py-1.5 text-xs text-[var(--mut)] leading-relaxed">
+                        {e.obs}
+                      </p>
+                    )
+                  )}
 
                   {t !== 'res' && (
                     <div className="flex flex-wrap gap-1.5">
@@ -871,7 +882,7 @@ export function SessionSheet({
                             )}
                             {!hideTimeColInCircuit && (
                               <td className="p-1 min-w-0">
-                                {isStandaloneTimed ? (
+                                {isStandaloneTimed && !isCoach ? (
                                   <div className="flex items-center gap-1 min-w-0">
                                     <input
                                       type="text"
@@ -895,25 +906,27 @@ export function SessionSheet({
                                         })
                                       }
                                     />
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        haptic('medium');
-                                        onStartWorkTimer(s, i, j);
-                                      }}
-                                      aria-label="Iniciar tiempo de trabajo"
-                                      className={`w-9 sm:w-10 h-10 rounded-lg border flex items-center justify-center shrink-0 cursor-pointer ${
-                                        isWorkForSet
-                                          ? 'bg-emerald-500 border-emerald-400 text-slate-950'
-                                          : 'border-emerald-500/45 bg-emerald-500/15 text-emerald-300'
-                                      }`}
-                                    >
-                                      {isWorkForSet && !restPaused ? (
-                                        <Pause className="w-4 h-4" />
-                                      ) : (
-                                        <Play className="w-4 h-4" />
-                                      )}
-                                    </button>
+                                    {!completed && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          haptic('medium');
+                                          onStartWorkTimer(s, i, j);
+                                        }}
+                                        aria-label="Iniciar tiempo de trabajo"
+                                        className={`w-9 sm:w-10 h-10 rounded-lg border flex items-center justify-center shrink-0 cursor-pointer ${
+                                          isWorkForSet
+                                            ? 'bg-emerald-500 border-emerald-400 text-slate-950'
+                                            : 'border-emerald-500/45 bg-emerald-500/15 text-emerald-300'
+                                        }`}
+                                      >
+                                        {isWorkForSet && !restPaused ? (
+                                          <Pause className="w-4 h-4" />
+                                        ) : (
+                                          <Play className="w-4 h-4" />
+                                        )}
+                                      </button>
+                                    )}
                                   </div>
                                 ) : (
                                   <input
@@ -950,7 +963,7 @@ export function SessionSheet({
                                     exs[i] = { ...exs[i], sets };
                                     return { ...cur, exercises: exs };
                                   });
-                                  if (nextDone) {
+                                  if (nextDone && !isCoach && !completed) {
                                     onAutoTimer(s, i);
                                   }
                                 }}
@@ -1014,7 +1027,7 @@ export function SessionSheet({
         <div className="tf-card p-4 space-y-2">
           <b className="text-sm text-[var(--ac2)] block">Resumen del entrenamiento</b>
           <div className="flex flex-wrap gap-4">
-            {elapsed > 0 && (
+            {!isCoach && elapsed > 0 && (
               <div className="text-xs text-[var(--mut)]">
                 <b className="block text-lg text-[var(--tx)] tabular-nums">{fm(elapsed)}</b>
                 Duración
@@ -1201,7 +1214,9 @@ export function SessionSheet({
               </button>
               {!workoutInProgress && (
                 <p className="text-center text-xs text-[var(--mut)]">
-                  Inicia el cronómetro de la sesión para poder finalizar el entrenamiento.
+                  {isCoach
+                    ? 'El entrenado aún no inicia esta sesión.'
+                    : 'Inicia el cronómetro de la sesión para poder finalizar el entrenamiento.'}
                 </p>
               )}
             </div>

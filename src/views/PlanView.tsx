@@ -7,9 +7,12 @@ import {
   GripVertical,
   Play,
   Plus,
+  RefreshCw,
   Timer,
   Trash2,
   Upload,
+  Weight,
+  X,
 } from 'lucide-react';
 import { haptic, unlockAudio } from '../lib/audioHaptics';
 import { WD, exFrom, iso, mon, nz, pRest, pd, secs, todayStr, uid } from '../lib/metrics';
@@ -37,6 +40,12 @@ interface PlanViewProps {
   ) => Promise<string>;
   onDeleteMonth?: (monthIndex: number) => void;
   onDeleteAnnex?: (annexId: string) => void;
+  onBulkUpdateWeights?: (
+    scope: 'month' | 'all',
+    updatesByNormalizedName: Record<string, string>,
+    syncCalendar: boolean
+  ) => void;
+  onSyncDayToCalendar?: (month: MonthPlan, dayIndex: number) => void;
 }
 
 interface CopiedDayClip {
@@ -800,6 +809,8 @@ export function PlanView({
   onUploadAnnexImage,
   onDeleteMonth,
   onDeleteAnnex,
+  onBulkUpdateWeights,
+  onSyncDayToCalendar,
 }: PlanViewProps) {
   const [applyDate, setApplyDate] = useState(() => iso(mon(pd(S.anchor))));
   const [applyWeeks, setApplyWeeks] = useState(4);
@@ -810,11 +821,17 @@ export function PlanView({
   const [confirmDeleteMonth, setConfirmDeleteMonth] = useState(false);
   const [copiedDay, setCopiedDay] = useState<CopiedDayClip | null>(null);
   const [copiedBlock, setCopiedBlock] = useState<CopiedBlockClip | null>(null);
+  const [weightEditorOpen, setWeightEditorOpen] = useState(false);
+  const [weightScope, setWeightScope] = useState<'month' | 'all'>('month');
+  const [weightDrafts, setWeightDrafts] = useState<Record<string, string>>({});
+  const [weightSyncCalendar, setWeightSyncCalendar] = useState(true);
+  const [weightFilter, setWeightFilter] = useState('');
 
   const blockKeysRef = useRef<Record<string, string[]>>({});
 
   useEffect(() => {
     setConfirmDeleteMonth(false);
+    setWeightDrafts({});
   }, [S.pm, S.user]);
 
   const pl = S.plans[S.user] || [];
@@ -1622,6 +1639,24 @@ export function PlanView({
                       ))}
                   </select>
                 )}
+                {onBulkUpdateWeights && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      haptic('light');
+                      setWeightEditorOpen((v) => !v);
+                      setWeightDrafts({});
+                    }}
+                    className={`min-h-[36px] px-3 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                      weightEditorOpen
+                        ? 'border-[var(--ac2)] bg-[var(--ac)]/20 text-[var(--ac2)]'
+                        : 'border-[var(--line)] bg-[var(--surface-2)] text-[var(--tx)] hover:border-[var(--ac2)]/50'
+                    }`}
+                  >
+                    <Weight className="w-3.5 h-3.5 text-[var(--ac2)]" />
+                    <span>Editar pesos</span>
+                  </button>
+                )}
               </div>
 
               {S.msg && <p className="text-xs text-[var(--ok)]">{S.msg}</p>}
@@ -1703,6 +1738,271 @@ export function PlanView({
               {S.msg2 && <p className="text-xs text-[var(--ac2)]">{S.msg2}</p>}
             </div>
           </div>
+
+          {/* Bulk Weight Editor (Month or Entire Program without deleting months) */}
+          {weightEditorOpen && onBulkUpdateWeights && (() => {
+            const targetMonths = weightScope === 'all' ? pl : [M];
+            const map = new Map<
+              string,
+              { key: string; name: string; count: number; rawValues: string[]; numericValues: number[] }
+            >();
+            targetMonths.forEach((mo) => {
+              if (!mo) return;
+              mo.d.forEach((dy) => {
+                dy.b.forEach((bl) => {
+                  bl[1].forEach((ex) => {
+                    const name = String(ex.n || '').trim();
+                    const key = nz(name);
+                    if (!key) return;
+                    const existing = map.get(key) || {
+                      key,
+                      name,
+                      count: 0,
+                      rawValues: [],
+                      numericValues: [],
+                    };
+                    existing.count++;
+                    const rv = String(ex.kg ?? '').trim();
+                    existing.rawValues.push(rv);
+                    const nv = parseFloat(rv);
+                    if (rv !== '' && Number.isFinite(nv)) {
+                      existing.numericValues.push(nv);
+                    }
+                    map.set(key, existing);
+                  });
+                });
+              });
+            });
+            const allRows = Array.from(map.values()).sort((a, b) =>
+              a.name.localeCompare(b.name, 'es')
+            );
+            const q = nz(weightFilter);
+            const visibleRows = q ? allRows.filter((r) => nz(r.name).includes(q)) : allRows;
+            const changedCount = Object.keys(weightDrafts).length;
+
+            const getRowDisplayCurrent = (row: (typeof allRows)[number]) => {
+              const uniqueRaw = Array.from(new Set(row.rawValues));
+              if (uniqueRaw.length === 1) {
+                return uniqueRaw[0] === '' ? 'Sin peso' : `${uniqueRaw[0]} kg`;
+              }
+              if (row.numericValues.length > 0) {
+                const mn = Math.min(...row.numericValues);
+                const mx = Math.max(...row.numericValues);
+                return mn === mx ? `${mn} kg` : `${mn}–${mx} kg`;
+              }
+              return 'Varios';
+            };
+
+            const getRowUniformBase = (row: (typeof allRows)[number]): string => {
+              const uniqueRaw = Array.from(new Set(row.rawValues));
+              return uniqueRaw.length === 1 ? uniqueRaw[0] : '';
+            };
+
+            const applyDeltaToRow = (row: (typeof allRows)[number], delta: number) => {
+              const curStr =
+                Object.prototype.hasOwnProperty.call(weightDrafts, row.key)
+                  ? weightDrafts[row.key]
+                  : getRowUniformBase(row);
+              const parsed = parseFloat(curStr);
+              const fallback = row.numericValues.length > 0 ? row.numericValues[0] : 0;
+              const base = Number.isFinite(parsed) ? parsed : fallback;
+              const nextVal = Math.max(0, Math.round((base + delta) * 10) / 10);
+              setWeightDrafts((prev) => ({
+                ...prev,
+                [row.key]: nextVal === 0 && curStr === '' ? '' : String(nextVal),
+              }));
+            };
+
+            const applyGlobalDelta = (delta: number) => {
+              haptic('light');
+              setWeightDrafts((prev) => {
+                const next = { ...prev };
+                allRows.forEach((row) => {
+                  const hasDraft = Object.prototype.hasOwnProperty.call(next, row.key);
+                  const curStr = hasDraft ? next[row.key] : getRowUniformBase(row);
+                  const parsed = parseFloat(curStr);
+                  if (!Number.isFinite(parsed) || parsed <= 0) return;
+                  const val = Math.max(0, Math.round((parsed + delta) * 10) / 10);
+                  next[row.key] = String(val);
+                });
+                return next;
+              });
+            };
+
+            return (
+              <div className="tf-card p-4 space-y-3 border-[var(--ac2)]/35">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <b className="text-sm block">Editar pesos del programa</b>
+                    <p className="text-xs text-[var(--mut)] mt-0.5">
+                      Modifica los kg de forma directa sin borrar meses ni perder sesiones completadas.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setWeightEditorOpen(false)}
+                    aria-label="Cerrar editor de pesos"
+                    className="tf-tap w-9 h-9 rounded-xl border border-[var(--line)] bg-[var(--surface-2)] flex items-center justify-center text-[var(--mut)] hover:text-[var(--tx)] shrink-0 cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                {/* Scope & quick global delta */}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="inline-flex rounded-xl border border-[var(--line)] bg-[var(--surface-2)] p-0.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        haptic('light');
+                        setWeightScope('month');
+                        setWeightDrafts({});
+                      }}
+                      className={`min-h-[34px] px-3 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
+                        weightScope === 'month'
+                          ? 'bg-[var(--ac)] text-white'
+                          : 'text-[var(--mut)] hover:text-[var(--tx)]'
+                      }`}
+                    >
+                      Solo {M.n}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        haptic('light');
+                        setWeightScope('all');
+                        setWeightDrafts({});
+                      }}
+                      className={`min-h-[34px] px-3 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
+                        weightScope === 'all'
+                          ? 'bg-[var(--ac)] text-white'
+                          : 'text-[var(--mut)] hover:text-[var(--tx)]'
+                      }`}
+                    >
+                      Todo el programa ({pl.length})
+                    </button>
+                  </div>
+
+                  <div className="flex items-center gap-1 flex-wrap">
+                    <span className="text-[11px] text-[var(--mut)] mr-1">Ajuste rápido:</span>
+                    {[-5, -2.5, 2.5, 5].map((delta) => (
+                      <button
+                        key={delta}
+                        type="button"
+                        onClick={() => applyGlobalDelta(delta)}
+                        className="min-h-[32px] px-2.5 rounded-lg border border-[var(--line)] bg-[var(--surface-2)] text-xs font-semibold tabular-nums hover:border-[var(--ac2)]/50 cursor-pointer"
+                      >
+                        {delta > 0 ? `+${delta}` : delta}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <input
+                  type="text"
+                  className="tf-input w-full px-3 py-2 text-xs"
+                  placeholder="Filtrar ejercicio…"
+                  value={weightFilter}
+                  onChange={(e) => setWeightFilter(e.target.value)}
+                />
+
+                {visibleRows.length === 0 ? (
+                  <p className="text-xs text-[var(--mut)] py-2">
+                    No hay ejercicios en esta selección.
+                  </p>
+                ) : (
+                  <div className="max-h-72 overflow-y-auto divide-y divide-[var(--line)]/50 pr-1">
+                    {visibleRows.map((row) => {
+                      const hasDraft = Object.prototype.hasOwnProperty.call(weightDrafts, row.key);
+                      const uniform = getRowUniformBase(row);
+                      const displayVal = hasDraft ? weightDrafts[row.key] : uniform;
+                      const currentLabel = getRowDisplayCurrent(row);
+                      return (
+                        <div
+                          key={row.key}
+                          className="py-2 flex items-center gap-2 min-w-0"
+                        >
+                          <div className="flex-1 min-w-0">
+                            <b className="block text-xs font-semibold truncate">{row.name}</b>
+                            <span className="block text-[11px] text-[var(--mut)] tabular-nums">
+                              Actual: {currentLabel} · {row.count} {row.count === 1 ? 'vez' : 'veces'}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => applyDeltaToRow(row, -2.5)}
+                              aria-label={`Bajar peso de ${row.name}`}
+                              className="w-8 h-9 rounded-lg border border-[var(--line)] bg-[var(--surface-2)] text-xs font-bold cursor-pointer"
+                            >
+                              −
+                            </button>
+                            <input
+                              type="text"
+                              inputMode="decimal"
+                              placeholder={uniform === '' && row.rawValues.length > 1 ? 'Varios' : 'kg'}
+                              value={displayVal}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setWeightDrafts((prev) => ({ ...prev, [row.key]: val }));
+                              }}
+                              className={`tf-input w-20 px-2 py-1.5 text-center text-xs font-semibold tabular-nums ${
+                                hasDraft ? 'ring-1 ring-[var(--ac2)] border-[var(--ac2)]' : ''
+                              }`}
+                            />
+                            <button
+                              type="button"
+                              onClick={() => applyDeltaToRow(row, 2.5)}
+                              aria-label={`Subir peso de ${row.name}`}
+                              className="w-8 h-9 rounded-lg border border-[var(--line)] bg-[var(--surface-2)] text-xs font-bold cursor-pointer"
+                            >
+                              +
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                <label className="flex items-center gap-2 text-xs text-[var(--mut)] pt-1 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={weightSyncCalendar}
+                    onChange={(e) => setWeightSyncCalendar(e.target.checked)}
+                    className="w-4 h-4 accent-[#A259FF]"
+                  />
+                  <span>
+                    Actualizar también sesiones pendientes en el calendario (no toca las completadas)
+                  </span>
+                </label>
+
+                <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                  {changedCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setWeightDrafts({})}
+                      className="min-h-[40px] px-3 rounded-xl border border-[var(--line)] bg-[var(--surface-2)] text-xs font-medium text-[var(--mut)] hover:text-[var(--tx)] cursor-pointer"
+                    >
+                      Descartar cambios
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={changedCount === 0}
+                    onClick={() => {
+                      haptic('success');
+                      onBulkUpdateWeights(weightScope, weightDrafts, weightSyncCalendar);
+                      setWeightDrafts({});
+                    }}
+                    className="tf-btn-pri min-h-[40px] px-4 rounded-xl text-xs font-semibold cursor-pointer disabled:opacity-45 disabled:pointer-events-none"
+                  >
+                    Guardar pesos{changedCount > 0 ? ` (${changedCount})` : ''}
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
 
           {/* Clipboard Banner for Copied Day / Block */}
           {(copiedDay || copiedBlock) && (
@@ -1802,6 +2102,21 @@ export function PlanView({
                       </option>
                     ))}
                   </select>
+                  {onSyncDayToCalendar && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        haptic('light');
+                        onSyncDayToCalendar(M, di);
+                      }}
+                      aria-label="Actualizar solo este día en el calendario"
+                      title="Actualizar solo esta sesión en los días pendientes del calendario sin tocar el resto del mes"
+                      className="min-h-[38px] px-2.5 rounded-xl border border-[var(--line)] bg-[var(--surface-2)] text-xs font-medium text-[var(--tx)] hover:border-[var(--ac2)]/50 inline-flex items-center gap-1 cursor-pointer shrink-0"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5 text-[var(--ac2)]" />
+                      <span className="hidden sm:inline">Sincronizar</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => handleCopyDay(di)}

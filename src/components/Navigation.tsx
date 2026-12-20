@@ -12,6 +12,7 @@ import {
   Calendar,
   ClipboardList,
   Clock,
+  MessageCircle,
   Timer,
   Trophy,
   User,
@@ -28,6 +29,7 @@ interface NavigationProps {
   isAdmin: boolean;
   hasPendingInvites: boolean;
   unreadNotifications: number;
+  unreadChatCount?: number;
   intervalMiniLeft: number | null;
   restMiniLeft: number | null;
   restMiniPhase?: 'work' | 'rest';
@@ -58,6 +60,7 @@ export function NavigationShell({
   os,
   hasPendingInvites,
   unreadNotifications,
+  unreadChatCount = 0,
   intervalMiniLeft,
   restMiniLeft,
   restMiniPhase = 'rest',
@@ -75,6 +78,7 @@ export function NavigationShell({
         { key: 'team', label: capWord(labels.plu), icon: Users },
         { key: 'month', label: 'Calendario', icon: Calendar },
         { key: 'plan', label: 'Plan', icon: ClipboardList },
+        { key: 'chat', label: 'Chat', icon: MessageCircle },
         { key: 'prog', label: 'Progreso', icon: BarChart3 },
         { key: 'pr', label: 'PR', icon: Trophy },
         { key: 'int', label: 'Intervalos', icon: Timer },
@@ -82,6 +86,7 @@ export function NavigationShell({
     : [
         { key: 'month', label: 'Calendario', icon: Calendar },
         { key: 'plan', label: 'Programa', icon: ClipboardList },
+        { key: 'chat', label: 'Chat', icon: MessageCircle },
         { key: 'prog', label: 'Progreso', icon: BarChart3 },
         { key: 'pr', label: 'PR', icon: Trophy },
         { key: 'int', label: 'Intervalos', icon: Timer },
@@ -276,7 +281,7 @@ export function NavigationShell({
   };
 
   const showLiveSessionPill =
-    (restMiniLeft !== null || activeSessionMini !== null) && S.view !== 'int';
+    !isCoach && (restMiniLeft !== null || activeSessionMini !== null) && S.view !== 'int';
 
   const isSecondaryView = S.view === 'perfil' || S.view === 'admin';
 
@@ -434,8 +439,15 @@ export function NavigationShell({
                     className="absolute inset-0 rounded-[20px] bg-[var(--ac)]/22 shadow-[inset_0_0_0_1px_rgba(224,200,255,0.28)] -z-10"
                   />
                 )}
-                <Icon className="w-[21px] h-[21px] shrink-0" strokeWidth={active ? 2.25 : 1.75} />
-                <span className="text-[10px] font-semibold tracking-tight truncate max-w-full">
+                <span className="relative">
+                  <Icon className="w-[20px] h-[20px] shrink-0" strokeWidth={active ? 2.25 : 1.75} />
+                  {tab.key === 'chat' && unreadChatCount > 0 && (
+                    <span className="absolute -top-1.5 -right-2 min-w-[16px] h-[16px] px-1 rounded-full bg-pink-500 text-white text-[9px] font-bold flex items-center justify-center tabular-nums">
+                      {unreadChatCount > 9 ? '9+' : unreadChatCount}
+                    </span>
+                  )}
+                </span>
+                <span className="text-[9px] sm:text-[10px] font-semibold tracking-tight truncate max-w-full">
                   {tab.label}
                 </span>
               </button>
@@ -470,9 +482,14 @@ export function NavigationShell({
                       className={`w-5 h-5 ${active ? 'text-[var(--ac2)]' : 'text-[var(--mut)]'}`}
                       strokeWidth={active ? 2.25 : 1.8}
                     />
+                    {tab.key === 'chat' && unreadChatCount > 0 && (
+                      <span className="absolute -top-0.5 right-1 min-w-[16px] h-[16px] px-1 rounded-full bg-pink-500 text-white text-[9px] font-bold flex items-center justify-center tabular-nums">
+                        {unreadChatCount > 9 ? '9+' : unreadChatCount}
+                      </span>
+                    )}
                   </span>
                   <span
-                    className={`text-[10.5px] font-medium truncate max-w-full px-0.5 ${
+                    className={`text-[9.5px] sm:text-[10.5px] font-medium truncate max-w-full px-0.5 ${
                       active ? 'text-[var(--tx)] font-semibold' : 'text-[var(--mut)]'
                     }`}
                   >

@@ -10,6 +10,7 @@ export type ActiveView =
   | 'prog'
   | 'pr'
   | 'int'
+  | 'chat'
   | 'perfil'
   | 'admin';
 
@@ -326,7 +327,7 @@ export interface ActiveIntervalRunner {
   };
 }
 
-export type NotificationKind = 'plan_change' | 'session_done' | 'next_session';
+export type NotificationKind = 'plan_change' | 'session_done' | 'next_session' | 'chat_message';
 export type NotifPermissionState = 'granted' | 'denied' | 'default' | 'unsupported';
 
 export interface AppNotification {
@@ -387,4 +388,26 @@ export interface FinishWorkoutOverlayState {
   isCoachView: boolean;
 }
 
+export type ChatMessageKind = 'text' | 'event';
+export type ChatEventType =
+  | 'plan_edit'
+  | 'exercise_edit'
+  | 'session_done'
+  | 'session_edit'
+  | 'day_sync'
+  | 'weight_edit';
 
+export interface ChatMessage {
+  id: string;
+  kind: ChatMessageKind;
+  senderUid: string;
+  senderRole: 'coach' | 'atleta';
+  senderName: string;
+  text: string;
+  createdAt: number;
+  eventType?: ChatEventType;
+  sessionId?: string;
+  sessionDate?: string;
+  readByCoach?: boolean;
+  readByAthlete?: boolean;
+}

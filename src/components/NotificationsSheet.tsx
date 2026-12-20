@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   ClipboardList,
   Maximize2,
+  MessageCircle,
   Trash2,
   X,
 } from 'lucide-react';
@@ -62,6 +63,13 @@ export function NotificationsSheet({
       return (
         <span className="w-9 h-9 rounded-xl bg-emerald-500/20 text-emerald-300 flex items-center justify-center shrink-0">
           <CheckCircle2 className="w-4.5 h-4.5" />
+        </span>
+      );
+    }
+    if (kind === 'chat_message') {
+      return (
+        <span className="w-9 h-9 rounded-xl bg-pink-500/20 text-pink-300 flex items-center justify-center shrink-0">
+          <MessageCircle className="w-4.5 h-4.5" />
         </span>
       );
     }
@@ -225,12 +233,17 @@ export function NotificationsSheet({
                     </span>
                   </div>
                   <p className="text-xs text-[var(--mut)] mt-0.5 leading-snug">{item.body}</p>
-                  {item.sessionId && (
+                  {item.sessionId ? (
                     <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[var(--ac2)] mt-1.5">
                       <Maximize2 className="w-3 h-3" />
                       {isCoach ? 'Ver sesión del atleta' : 'Abrir sesión en pantalla completa'}
                     </span>
-                  )}
+                  ) : item.kind === 'chat_message' ? (
+                    <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[var(--ac2)] mt-1.5">
+                      <MessageCircle className="w-3 h-3" />
+                      Abrir chat
+                    </span>
+                  ) : null}
                 </div>
                 {!item.read && (
                   <span className="w-2 h-2 rounded-full bg-[#A259FF] shrink-0 mt-1.5" />
