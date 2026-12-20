@@ -4,7 +4,9 @@ import {
   ChevronRight,
   ClipboardPaste,
   Copy,
+  Eye,
   GripVertical,
+  Pencil,
   Play,
   Plus,
   RefreshCw,
@@ -826,6 +828,7 @@ export function PlanView({
   const [weightDrafts, setWeightDrafts] = useState<Record<string, string>>({});
   const [weightSyncCalendar, setWeightSyncCalendar] = useState(true);
   const [weightFilter, setWeightFilter] = useState('');
+  const [previewAsAthlete, setPreviewAsAthlete] = useState(false);
 
   const blockKeysRef = useRef<Record<string, string[]>>({});
 
@@ -837,6 +840,7 @@ export function PlanView({
   const pl = S.plans[S.user] || [];
   const M: MonthPlan | undefined = pl[S.pm] || pl[0];
   const isAthlete = S.role === 'atleta';
+  const showAthleteView = isAthlete || previewAsAthlete;
 
   const updateMonth = (fn: (m: MonthPlan) => MonthPlan) => {
     onUpdateState((prev) => {
@@ -901,10 +905,40 @@ export function PlanView({
     );
   };
 
-  // Athlete Read-Only Program View
-  if (isAthlete) {
+  // Athlete Read-Only Program View (also reused as exact Coach Preview)
+  if (showAthleteView) {
+    const isCoachPreview = !isAthlete && previewAsAthlete;
     return (
       <div className="space-y-4">
+        {isCoachPreview && (
+          <div className="rounded-2xl border border-[var(--ac2)]/45 bg-[var(--ac)]/15 px-3.5 py-2.5 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span className="w-8 h-8 rounded-xl bg-[var(--ac)]/25 text-[var(--ac2)] flex items-center justify-center shrink-0">
+                <Eye className="w-4 h-4" />
+              </span>
+              <div className="min-w-0">
+                <b className="block text-xs font-bold text-[var(--tx)] truncate">
+                  Vista previa como entrenado · {S.user}
+                </b>
+                <span className="block text-[11px] text-[var(--mut)] leading-tight">
+                  Así ve tu entrenado este plan (solo lectura).
+                </span>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                haptic('light');
+                setPreviewAsAthlete(false);
+              }}
+              className="tf-tap tf-btn-pri min-h-[36px] px-3 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+            >
+              <Pencil className="w-3.5 h-3.5" />
+              <span>Editar</span>
+            </button>
+          </div>
+        )}
+
         <div className="flex gap-2 overflow-x-auto no-scrollbar pt-1">
           {pl.map((m, i) => (
             <button
@@ -928,7 +962,9 @@ export function PlanView({
         {!M ? (
           <div className="tf-card p-5">
             <p className="text-sm text-[var(--mut)]">
-              Aún no tienes un programa asignado. Puedes importar una rutina o vincularte con tu entrenador en Perfil → Cuenta.
+              {isCoachPreview
+                ? 'Este entrenado aún no tiene meses cargados en su plan.'
+                : 'Aún no tienes un programa asignado. Puedes importar una rutina o vincularte con tu entrenador en Perfil → Cuenta.'}
             </p>
           </div>
         ) : (
@@ -1037,25 +1073,27 @@ export function PlanView({
           </div>
         )}
 
-        <button
-          type="button"
-          onClick={() => {
-            haptic('light');
-            onOpenImport();
-          }}
-          className="tf-card w-full p-4 flex items-center gap-3 text-left hover:border-[var(--ac2)]/50 cursor-pointer"
-        >
-          <span className="w-9 h-9 rounded-xl bg-[var(--ac)]/20 text-[var(--ac2)] flex items-center justify-center shrink-0">
-            <Upload className="w-5 h-5" />
-          </span>
-          <span className="flex-1 min-w-0">
-            <b className="block text-sm">Importar Rutina (PDF / Word)</b>
-            <span className="block text-xs text-[var(--mut)]">
-              Sube un archivo y la app arma la rutina
+        {!isCoachPreview && (
+          <button
+            type="button"
+            onClick={() => {
+              haptic('light');
+              onOpenImport();
+            }}
+            className="tf-card w-full p-4 flex items-center gap-3 text-left hover:border-[var(--ac2)]/50 cursor-pointer"
+          >
+            <span className="w-9 h-9 rounded-xl bg-[var(--ac)]/20 text-[var(--ac2)] flex items-center justify-center shrink-0">
+              <Upload className="w-5 h-5" />
             </span>
-          </span>
-          <ChevronRight className="w-5 h-5 text-[var(--mut)] shrink-0" />
-        </button>
+            <span className="flex-1 min-w-0">
+              <b className="block text-sm">Importar Rutina (PDF / Word)</b>
+              <span className="block text-xs text-[var(--mut)]">
+                Sube un archivo y la app arma la rutina
+              </span>
+            </span>
+            <ChevronRight className="w-5 h-5 text-[var(--mut)] shrink-0" />
+          </button>
+        )}
 
         {zoomedSrc && (
           <div
@@ -1438,6 +1476,19 @@ export function PlanView({
         >
           + Mes
         </button>
+        {M && (
+          <button
+            type="button"
+            onClick={() => {
+              haptic('light');
+              setPreviewAsAthlete(true);
+            }}
+            className="tf-tap min-h-[42px] px-3.5 rounded-xl border border-[var(--ac2)]/45 bg-[var(--ac)]/15 text-xs font-semibold text-[var(--ac2)] inline-flex items-center gap-1.5 ml-auto cursor-pointer hover:bg-[var(--ac)]/25 transition-colors"
+          >
+            <Eye className="w-4 h-4 shrink-0" />
+            <span>Ver como entrenado</span>
+          </button>
+        )}
       </div>
 
       {/* Import Routine Row */}

@@ -12,6 +12,7 @@ import {
   RefreshCw,
   RotateCcw,
   Send,
+  Trash2,
   Weight,
 } from 'lucide-react';
 import { haptic } from '../lib/audioHaptics';
@@ -30,6 +31,7 @@ interface ChatViewProps {
   errorMsg?: string;
   onSelectAthlete: (athleteName: string) => void;
   onSendMessage: (text: string) => Promise<void>;
+  onDeleteMessage?: (msg: ChatMessage) => Promise<void>;
   onRetryMessage?: (msg: ChatMessage) => void;
   onReconnect?: () => void;
   onOpenSession: (sessionId: string) => void;
@@ -95,6 +97,7 @@ export function ChatView({
   errorMsg,
   onSelectAthlete,
   onSendMessage,
+  onDeleteMessage,
   onRetryMessage,
   onReconnect,
   onOpenSession,
@@ -103,6 +106,8 @@ export function ChatView({
   onMarkThreadRead,
 }: ChatViewProps) {
   const [draft, setDraft] = useState('');
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const lastThreadRef = useRef(activeAthlete);
@@ -161,6 +166,20 @@ export function ChatView({
     void onSendMessage(cleaned).catch(() => {
       // Error state and inline retry button are tracked directly on the failed message bubble
     });
+  };
+
+  const handleConfirmDelete = async (msg: ChatMessage) => {
+    if (!onDeleteMessage || deletingId) return;
+    setDeletingId(msg.id);
+    haptic('light');
+    try {
+      await onDeleteMessage(msg);
+      setConfirmDeleteId(null);
+    } catch {
+      setConfirmDeleteId(null);
+    } finally {
+      setDeletingId(null);
+    }
   };
 
   return (
@@ -317,6 +336,8 @@ export function ChatView({
                     {group.items.map((msg) => {
                       if (msg.kind === 'event') {
                         const isDone = msg.eventType === 'session_done';
+                        const canDeleteEvt = Boolean(onDeleteMessage && msg.senderUid === myUid);
+                        const confirmingEvt = confirmDeleteId === msg.id;
                         return (
                           <div
                             key={msg.id}
@@ -339,18 +360,55 @@ export function ChatView({
                               <p className="text-xs text-[var(--tx)]/90 leading-snug break-words">
                                 {msg.text}
                               </p>
-                              {msg.sessionId && (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    haptic('light');
-                                    onOpenSession(msg.sessionId!);
-                                  }}
-                                  className="text-[11px] font-semibold text-[var(--ac2)] hover:underline cursor-pointer pt-0.5"
-                                >
-                                  Ver sesión
-                                </button>
-                              )}
+                              <div className="flex items-center justify-between gap-2 pt-0.5 flex-wrap">
+                                {msg.sessionId ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      haptic('light');
+                                      onOpenSession(msg.sessionId!);
+                                    }}
+                                    className="text-[11px] font-semibold text-[var(--ac2)] hover:underline cursor-pointer"
+                                  >
+                                    Ver sesión
+                                  </button>
+                                ) : (
+                                  <span />
+                                )}
+                                {canDeleteEvt &&
+                                  (confirmingEvt ? (
+                                    <span className="inline-flex items-center gap-2 text-[10.5px]">
+                                      <button
+                                        type="button"
+                                        disabled={deletingId === msg.id}
+                                        onClick={() => void handleConfirmDelete(msg)}
+                                        className="font-semibold text-rose-300 hover:underline cursor-pointer disabled:opacity-50"
+                                      >
+                                        {deletingId === msg.id ? 'Borrando…' : 'Eliminar'}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setConfirmDeleteId(null)}
+                                        className="text-[var(--mut)] hover:text-[var(--tx)] cursor-pointer"
+                                      >
+                                        Cancelar
+                                      </button>
+                                    </span>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      aria-label="Eliminar aviso"
+                                      title="Eliminar"
+                                      onClick={() => {
+                                        haptic('light');
+                                        setConfirmDeleteId(msg.id);
+                                      }}
+                                      className="inline-flex items-center gap-1 text-[10.5px] text-[var(--mut)] hover:text-rose-300 cursor-pointer"
+                                    >
+                                      <Trash2 className="w-3 h-3" />
+                                    </button>
+                                  ))}
+                              </div>
                             </div>
                           </div>
                         );
@@ -360,6 +418,7 @@ export function ChatView({
                       const readByOther = isCoach ? Boolean(msg.readByAthlete) : Boolean(msg.readByCoach);
                       const isSending = msg.deliveryState === 'sending';
                       const isFailed = msg.deliveryState === 'failed';
+                      const confirmingDelete = confirmDeleteId === msg.id;
                       return (
                         <div
                           key={msg.id}
@@ -376,7 +435,7 @@ export function ChatView({
                           >
                             {msg.text}
                           </div>
-                          <div className="flex items-center gap-1.5 mt-0.5 px-1 text-[10px] text-[var(--mut)] tabular-nums">
+                          <div className="flex items-center gap-1.5 mt-0.5 px-1 text-[10px] text-[var(--mut)] tabular-nums flex-wrap justify-end">
                             <span>{formatClock(msg.createdAt)}</span>
                             {mine && isFailed ? (
                               <button
@@ -399,6 +458,39 @@ export function ChatView({
                                 <Check className="w-3 h-3 opacity-75" />
                               )
                             ) : null}
+                            {mine && onDeleteMessage &&
+                              (confirmingDelete ? (
+                                <span className="inline-flex items-center gap-1.5 ml-1">
+                                  <button
+                                    type="button"
+                                    disabled={deletingId === msg.id}
+                                    onClick={() => void handleConfirmDelete(msg)}
+                                    className="font-semibold text-rose-300 hover:underline cursor-pointer disabled:opacity-50"
+                                  >
+                                    {deletingId === msg.id ? 'Borrando…' : 'Eliminar'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteId(null)}
+                                    className="text-[var(--mut)] hover:text-[var(--tx)] cursor-pointer"
+                                  >
+                                    Cancelar
+                                  </button>
+                                </span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  aria-label="Eliminar mensaje"
+                                  title="Eliminar mensaje"
+                                  onClick={() => {
+                                    haptic('light');
+                                    setConfirmDeleteId(msg.id);
+                                  }}
+                                  className="ml-0.5 p-0.5 text-[var(--mut)]/80 hover:text-rose-300 transition-colors cursor-pointer"
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                </button>
+                              ))}
                           </div>
                         </div>
                       );

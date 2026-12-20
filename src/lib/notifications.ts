@@ -39,10 +39,82 @@ export async function requestNotificationPermission(): Promise<NotifPermissionSt
   }
 }
 
+export interface NotificationDeepLinkData {
+  url: string;
+  kind?: AppNotification['kind'];
+  sessionId?: string;
+  date?: string;
+  athleteName?: string;
+}
+
+export function buildNotificationTargetUrl(
+  data?: Omit<NotificationDeepLinkData, 'url'>
+): string {
+  if (!data) return '/';
+  const params = new URLSearchParams();
+  if (data.kind === 'chat_message') {
+    params.set('open', 'chat');
+  } else if (data.sessionId) {
+    params.set('open', 'session');
+    params.set('sid', data.sessionId);
+  } else if (data.kind === 'plan_change') {
+    params.set('open', 'plan');
+  } else if (data.date) {
+    params.set('open', 'month');
+  }
+  if (data.date) params.set('date', data.date);
+  if (data.athleteName) params.set('ath', data.athleteName);
+  const qs = params.toString();
+  return qs ? `/?${qs}` : '/';
+}
+
+export function parseNotificationDeepLinkFromSearch(
+  search: string
+): Omit<NotificationDeepLinkData, 'url'> | null {
+  try {
+    const params = new URLSearchParams(search);
+    const open = params.get('open');
+    if (!open) return null;
+    const sid = params.get('sid') || undefined;
+    const date = params.get('date') || undefined;
+    const athleteName = params.get('ath') || undefined;
+    if (open === 'chat') {
+      return { kind: 'chat_message', athleteName };
+    }
+    if (open === 'session' && sid) {
+      return { kind: 'next_session', sessionId: sid, date, athleteName };
+    }
+    if (open === 'plan') {
+      return { kind: 'plan_change', date, athleteName };
+    }
+    if (open === 'month') {
+      return { date, athleteName };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function getActiveSwRegistration(): Promise<ServiceWorkerRegistration | undefined> {
+  if (!('serviceWorker' in navigator)) return undefined;
+  try {
+    const existing = await navigator.serviceWorker.getRegistration();
+    if (existing) return existing;
+    return await Promise.race([
+      navigator.serviceWorker.ready,
+      new Promise<undefined>((resolve) => window.setTimeout(() => resolve(undefined), 1200)),
+    ]);
+  } catch {
+    return undefined;
+  }
+}
+
 export async function dispatchSystemNotification(
   title: string,
   body: string,
-  tag?: string
+  tag?: string,
+  meta?: Omit<NotificationDeepLinkData, 'url'>
 ): Promise<boolean> {
   if (typeof window === 'undefined' || !('Notification' in window)) {
     return false;
@@ -50,25 +122,50 @@ export async function dispatchSystemNotification(
   if (window.Notification.permission !== 'granted') {
     return false;
   }
-  const options: NotificationOptions = {
+  const deepLinkData: NotificationDeepLinkData = {
+    ...(meta || {}),
+    url: buildNotificationTargetUrl(meta),
+  };
+  const options = {
     body,
     icon: '/pwa-192x192.png',
-    badge: '/favicon-32x32.png',
+    badge: '/brand/android/ic_launcher_monochrome.png',
+    lang: 'es',
     tag: tag || `trazikfit-${Date.now()}`,
-  };
+    renotify: true,
+    vibrate: [120, 60, 120],
+    data: deepLinkData,
+  } as NotificationOptions;
+
   try {
-    if ('serviceWorker' in navigator) {
-      const reg = await navigator.serviceWorker.getRegistration();
-      if (reg && typeof reg.showNotification === 'function') {
-        await reg.showNotification(title, options);
-        return true;
-      }
+    const reg = await getActiveSwRegistration();
+    if (reg && typeof reg.showNotification === 'function') {
+      await reg.showNotification(title, options);
+      return true;
     }
-    new window.Notification(title, options);
+    const n = new window.Notification(title, options);
+    n.onclick = () => {
+      try {
+        window.focus();
+      } catch {
+        // ignore
+      }
+      window.dispatchEvent(new CustomEvent('tf-notif-click', { detail: deepLinkData }));
+      n.close();
+    };
     return true;
   } catch {
     try {
-      new window.Notification(title, options);
+      const n = new window.Notification(title, options);
+      n.onclick = () => {
+        try {
+          window.focus();
+        } catch {
+          // ignore
+        }
+        window.dispatchEvent(new CustomEvent('tf-notif-click', { detail: deepLinkData }));
+        n.close();
+      };
       return true;
     } catch {
       return false;

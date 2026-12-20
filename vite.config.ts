@@ -24,6 +24,8 @@ export default defineConfig(() => {
           'pwa-512x512.png',
           'pwa-maskable-512x512.png',
           'brand/logo/trazikfit-mark.png',
+          'brand/android/ic_launcher_monochrome.png',
+          'sw-notifications.js',
         ],
         manifest: {
           id: '/',
@@ -63,6 +65,7 @@ export default defineConfig(() => {
         workbox: {
           maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
+          importScripts: ['/sw-notifications.js'],
           navigateFallbackDenylist: [/^\/__\/auth/],
           runtimeCaching: [
             {
@@ -97,7 +100,7 @@ export default defineConfig(() => {
         },
         devOptions: {
           enabled: true,
-          type: 'module',
+          type: 'classic',
         },
       }),
       // Copies src/assets into dist/ so root-relative URLs like

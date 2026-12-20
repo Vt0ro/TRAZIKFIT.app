@@ -287,6 +287,11 @@ service cloud.firestore {
             && incoming().diff(existing()).affectedKeys().hasOnly(['readByCoach'])
             && incoming().readByCoach is bool)
         );
+        allow delete: if isVerified() && isValidId(uid) && isValidId(mid)
+          && existing().senderUid == request.auth.uid && (
+            request.auth.uid == uid
+            || (isTrainer() && linked(uid))
+          );
       }
     }
 

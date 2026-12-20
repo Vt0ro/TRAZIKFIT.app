@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { BellRing, CheckCircle2, Maximize2, X } from 'lucide-react';
+import { CheckCircle2, Maximize2, MessageCircle, X } from 'lucide-react';
 import {
   onAuthStateChanged,
   signInWithPopup,
@@ -86,13 +86,16 @@ import {
   isSessionFullyDone,
   loadNotificationWatermark,
   loadUserNotifications,
+  parseNotificationDeepLinkFromSearch,
   requestNotificationPermission,
   saveNotificationWatermark,
   saveUserNotifications,
+  type NotificationDeepLinkData,
   type NotificationWatermark,
 } from './lib/notifications';
 import { usePlatform } from './hooks/usePlatform';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { BrandMark } from './components/BrandMark';
 import { LoginView } from './components/LoginView';
 import { InviteGateView } from './components/InviteGateView';
 import { SplashScreen } from './components/SplashScreen';
@@ -646,6 +649,7 @@ function MainApp() {
   const toastTimerRef = useRef<number | null>(null);
   const notifBannerTimerRef = useRef<number | null>(null);
   const notifWmRef = useRef<NotificationWatermark>({});
+  const pendingNotifTargetRef = useRef<Omit<NotificationDeepLinkData, 'url'> | null>(null);
   const lastRestTickSecRef = useRef<number>(-1);
   const handledRestEndRef = useRef<number | null>(null);
   const completedCircuitSessionRef = useRef<string | null>(null);
@@ -759,7 +763,12 @@ function MainApp() {
         setNotifBanner(null);
       }, 5200);
       playActionCue('save');
-      void dispatchSystemNotification(draft.title, draft.body, `tf-${draft.kind}`);
+      void dispatchSystemNotification(draft.title, draft.body, `tf-${draft.kind}`, {
+        kind: draft.kind,
+        sessionId: draft.sessionId,
+        date: draft.date,
+        athleteName: draft.athleteName,
+      });
     },
     []
   );
@@ -820,6 +829,79 @@ function MainApp() {
       setS((prev) => ({ ...prev, view: 'plan' }));
     }
   }, []);
+
+  const applyNotifDeepLink = useCallback(
+    (payload: Omit<NotificationDeepLinkData, 'url'> | null | undefined) => {
+      if (!payload) return;
+      if (payload.athleteName && stateRef.current.role === 'coach') {
+        setS((prev) =>
+          prev.users.includes(payload.athleteName!)
+            ? { ...prev, user: payload.athleteName!, pm: 0 }
+            : prev
+        );
+      }
+      if (payload.kind === 'chat_message') {
+        setActiveSessionId(null);
+        setS((prev) => ({ ...prev, view: 'chat' }));
+      } else if (payload.sessionId) {
+        setActiveSessionId(payload.sessionId);
+      } else if (payload.date) {
+        setS((prev) => ({ ...prev, view: 'month', anchor: payload.date! }));
+      } else if (payload.kind === 'plan_change') {
+        setS((prev) => ({ ...prev, view: 'plan' }));
+      }
+    },
+    []
+  );
+
+  // Capture deep-link from URL (cold launch from lock-screen notification) and listen for SW / fallback clicks
+  useEffect(() => {
+    const initialTarget = parseNotificationDeepLinkFromSearch(window.location.search);
+    if (initialTarget) {
+      pendingNotifTargetRef.current = initialTarget;
+      try {
+        window.history.replaceState({}, '', window.location.pathname);
+      } catch {
+        // ignore
+      }
+    }
+
+    const handleSwMessage = (event: MessageEvent) => {
+      const msg = event.data as {
+        type?: string;
+        payload?: Omit<NotificationDeepLinkData, 'url'>;
+      } | null;
+      if (msg?.type === 'TF_NOTIF_CLICK' && msg.payload) {
+        if (readyRef.current && meRef.current) {
+          applyNotifDeepLink(msg.payload);
+        } else {
+          pendingNotifTargetRef.current = msg.payload;
+        }
+      }
+    };
+
+    const handleFallbackClick = (event: Event) => {
+      const detail = (event as CustomEvent<Omit<NotificationDeepLinkData, 'url'>>).detail;
+      if (!detail) return;
+      if (readyRef.current && meRef.current) {
+        applyNotifDeepLink(detail);
+      } else {
+        pendingNotifTargetRef.current = detail;
+      }
+    };
+
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.addEventListener('message', handleSwMessage);
+    }
+    window.addEventListener('tf-notif-click', handleFallbackClick);
+
+    return () => {
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.removeEventListener('message', handleSwMessage);
+      }
+      window.removeEventListener('tf-notif-click', handleFallbackClick);
+    };
+  }, [applyNotifDeepLink]);
 
   const postChatMessage = useCallback(
     async (
@@ -4916,6 +4998,14 @@ function MainApp() {
     }
   }, [stillBooting, bootSplashDone]);
 
+  // Execute pending notification deep-link once authenticated & cloud state is ready
+  useEffect(() => {
+    if (!me || !hasAppAccess || !ready || !pendingNotifTargetRef.current) return;
+    const target = pendingNotifTargetRef.current;
+    pendingNotifTargetRef.current = null;
+    applyNotifDeepLink(target);
+  }, [me, hasAppAccess, ready, applyNotifDeepLink]);
+
   const showSplash = !bootSplashDone;
   const splashProgress = !authResolved
     ? 40
@@ -5021,6 +5111,64 @@ function MainApp() {
       }).catch(() => {});
     },
     [activeChatTargetUid, attachChatListener, isCoach, postChatMessage]
+  );
+
+  const handleDeleteActiveChatMessage = useCallback(
+    async (msg: ChatMessage) => {
+      if (!activeChatTargetUid) return;
+      const user = meRef.current;
+      if (!user || msg.senderUid !== user.uid) return;
+
+      // Remove failed or still-pending optimistic drafts locally without hitting Firestore
+      if (msg.deliveryState === 'failed') {
+        setChatPendingByUid((prev) => {
+          const cur = prev[activeChatTargetUid];
+          if (!cur) return prev;
+          return { ...prev, [activeChatTargetUid]: cur.filter((m) => m.id !== msg.id) };
+        });
+        setChatSendError('');
+        return;
+      }
+
+      if (!user.emailVerified) {
+        setChatSendError('Verifica tu correo con Google para eliminar mensajes.');
+        return;
+      }
+
+      const targetUid = activeChatTargetUid;
+      const prevMessages = chatMessagesByUidRef.current[targetUid] || [];
+      setChatMessagesByUid((prev) => {
+        const cur = prev[targetUid];
+        if (!cur) return prev;
+        return { ...prev, [targetUid]: cur.filter((m) => m.id !== msg.id) };
+      });
+      setChatPendingByUid((prev) => {
+        const cur = prev[targetUid];
+        if (!cur) return prev;
+        return { ...prev, [targetUid]: cur.filter((m) => m.id !== msg.id) };
+      });
+
+      try {
+        await deleteDoc(doc(db, 'users', targetUid, 'messages', msg.id));
+        setChatSendError('');
+      } catch (err) {
+        // Restore deleted message if Firestore rejects (e.g. rules not yet published or offline)
+        setChatMessagesByUid((prev) => {
+          const cur = prev[targetUid] || [];
+          if (cur.some((m) => m.id === msg.id)) return prev;
+          const original = prevMessages.find((m) => m.id === msg.id) || msg;
+          return {
+            ...prev,
+            [targetUid]: [...cur, original].sort(
+              (a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id)
+            ),
+          };
+        });
+        setChatSendError(friendlyChatError(err));
+        throw err;
+      }
+    },
+    [activeChatTargetUid]
   );
 
   const handleReconnectChat = useCallback(() => {
@@ -5346,6 +5494,7 @@ function MainApp() {
           errorMsg={activeChatError}
           onSelectAthlete={handleSelectChatAthlete}
           onSendMessage={handleSendActiveChatMessage}
+          onDeleteMessage={handleDeleteActiveChatMessage}
           onRetryMessage={handleRetryActiveChatMessage}
           onReconnect={handleReconnectChat}
           onOpenSession={handleOpenChatSession}
@@ -5528,8 +5677,8 @@ function MainApp() {
                 onClick={() => handleClickNotification(notifBanner)}
                 className="flex-1 min-w-0 flex items-start gap-2.5 text-left cursor-pointer"
               >
-                <span className="w-8 h-8 rounded-xl bg-[#A259FF]/20 text-[#E0C8FF] flex items-center justify-center shrink-0">
-                  <BellRing className="w-4 h-4" />
+                <span className="w-10 h-10 rounded-xl bg-[#1A0D38] border border-[#A259FF]/35 flex items-center justify-center shrink-0">
+                  <BrandMark className="w-7 h-7" />
                 </span>
                 <div className="min-w-0 flex-1">
                   <b className="block text-xs font-bold text-white truncate">
@@ -5538,12 +5687,17 @@ function MainApp() {
                   <span className="block text-[11px] text-[#CFC8DD] leading-snug">
                     {notifBanner.body}
                   </span>
-                  {notifBanner.sessionId && (
+                  {notifBanner.sessionId ? (
                     <span className="inline-flex items-center gap-1 text-[10.5px] font-semibold text-[#E0C8FF] mt-1">
                       <Maximize2 className="w-3 h-3" />
                       {isCoach ? 'Abrir sesión' : 'Entrenar en pantalla completa'}
                     </span>
-                  )}
+                  ) : notifBanner.kind === 'chat_message' ? (
+                    <span className="inline-flex items-center gap-1 text-[10.5px] font-semibold text-[#E0C8FF] mt-1">
+                      <MessageCircle className="w-3 h-3" />
+                      Abrir chat
+                    </span>
+                  ) : null}
                 </div>
               </button>
               <button

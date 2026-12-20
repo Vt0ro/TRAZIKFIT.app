@@ -12,6 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import { BottomSheet } from './BottomSheet';
+import { BrandMark } from './BrandMark';
 import { haptic } from '../lib/audioHaptics';
 import { formatNotifTime } from '../lib/notifications';
 import type {
@@ -85,8 +86,8 @@ export function NotificationsSheet({
       <div className="space-y-4">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2.5">
-            <span className="w-9 h-9 rounded-xl bg-[var(--ac)]/20 text-[var(--ac2)] flex items-center justify-center">
-              <BellRing className="w-5 h-5" />
+            <span className="w-10 h-10 rounded-xl bg-[#1A0D38] border border-[var(--ac2)]/30 flex items-center justify-center shrink-0">
+              <BrandMark className="w-7 h-7" />
             </span>
             <div>
               <h3 className="font-display text-lg font-bold leading-tight">Notificaciones</h3>
@@ -159,10 +160,15 @@ export function NotificationsSheet({
           )}
 
           {permission === 'granted' && notifEnabled && (
-            <p className="text-[11px] text-emerald-400 flex items-center gap-1.5">
-              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-              Notificaciones del dispositivo habilitadas.
-            </p>
+            <div className="space-y-1">
+              <p className="text-[11px] text-emerald-400 flex items-center gap-1.5">
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                Notificaciones del dispositivo habilitadas con el logo de TrazikFit.
+              </p>
+              <p className="text-[10.5px] text-[var(--mut)] leading-snug pl-5">
+                Al tocar una notificación (incluso con la pantalla bloqueada) entrarás directo al chat, sesión o plan. Instálala en tu pantalla de inicio para acceso instantáneo.
+              </p>
+            </div>
           )}
 
           {permission === 'denied' && notifEnabled && (
