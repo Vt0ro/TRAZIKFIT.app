@@ -66,7 +66,7 @@ export default defineConfig(() => {
           maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
           importScripts: ['/sw-notifications.js'],
-          navigateFallbackDenylist: [/^\/__\/auth/],
+          navigateFallbackDenylist: [/^\/__\/auth/, /^\/api\//],
           runtimeCaching: [
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,

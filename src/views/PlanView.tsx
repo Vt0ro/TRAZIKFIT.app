@@ -109,6 +109,572 @@ function isDayBlankPlaceholder(d: DayPlan): boolean {
   );
 }
 
+const WEEK_DAYS_ORDERED = [1, 2, 3, 4, 5, 6, 0] as const;
+const WEEK_ORDER_INDEX: Record<number, number> = {
+  1: 0,
+  2: 1,
+  3: 2,
+  4: 3,
+  5: 4,
+  6: 5,
+  0: 6,
+};
+
+interface WeeklyDayMoverProps {
+  currentMonthId: string;
+  days: DayPlan[];
+  copiedDay: CopiedDayClip | null;
+  moveFeedback: string;
+  onMoveDayToWeekday: (fromIndex: number, targetWd: number) => void;
+  onJumpToDay: (dayIndex: number) => void;
+  onCopyDay: (dayIndex: number) => void;
+  onPasteDayToWeekday: (targetWd: number) => void;
+  onClearCopiedDay: () => void;
+}
+
+function WeeklyDayMover({
+  currentMonthId,
+  days,
+  copiedDay,
+  moveFeedback,
+  onMoveDayToWeekday,
+  onJumpToDay,
+  onCopyDay,
+  onPasteDayToWeekday,
+  onClearCopiedDay,
+}: WeeklyDayMoverProps) {
+  const [draggingDayIdx, setDraggingDayIdx] = useState<number | null>(null);
+  const [hoverWd, setHoverWd] = useState<number | null>(null);
+  const pointerStartRef = useRef<{ x: number; y: number; moved: boolean } | null>(null);
+  const slotRefs = useRef<Record<number, HTMLDivElement | null>>({});
+
+  const resolveWdAtPoint = (x: number, y: number): number | null => {
+    for (const wd of WEEK_DAYS_ORDERED) {
+      const el = slotRefs.current[wd];
+      if (!el) continue;
+      const r = el.getBoundingClientRect();
+      if (x >= r.left - 4 && x <= r.right + 4 && y >= r.top - 10 && y <= r.bottom + 10) {
+        return wd;
+      }
+    }
+    return null;
+  };
+
+  const handlePointerDown = (e: React.PointerEvent, dayIdx: number) => {
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+    pointerStartRef.current = { x: e.clientX, y: e.clientY, moved: false };
+    setDraggingDayIdx(dayIdx);
+    setHoverWd(days[dayIdx]?.wd ?? null);
+    try {
+      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    } catch {
+      // ignore if capture unavailable
+    }
+  };
+
+  const handlePointerMove = (e: React.PointerEvent) => {
+    if (draggingDayIdx === null) return;
+    const start = pointerStartRef.current;
+    if (start && !start.moved) {
+      if (Math.hypot(e.clientX - start.x, e.clientY - start.y) > 6) {
+        start.moved = true;
+        haptic('light');
+      }
+    }
+    const target = resolveWdAtPoint(e.clientX, e.clientY);
+    if (target !== hoverWd) {
+      setHoverWd(target);
+    }
+  };
+
+  const handlePointerUp = (e: React.PointerEvent, dayIdx: number) => {
+    if (draggingDayIdx === null) return;
+    const start = pointerStartRef.current;
+    const targetWd = resolveWdAtPoint(e.clientX, e.clientY) ?? hoverWd;
+    const sourceWd = days[dayIdx]?.wd;
+    pointerStartRef.current = null;
+    setDraggingDayIdx(null);
+    setHoverWd(null);
+    try {
+      (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+
+    if (!start?.moved) {
+      onJumpToDay(dayIdx);
+      return;
+    }
+
+    if (targetWd !== null && sourceWd !== undefined && targetWd !== sourceWd) {
+      haptic('medium');
+      onMoveDayToWeekday(dayIdx, targetWd);
+    }
+  };
+
+  const handlePointerCancel = () => {
+    pointerStartRef.current = null;
+    setDraggingDayIdx(null);
+    setHoverWd(null);
+  };
+
+  const draggedDay = draggingDayIdx !== null ? days[draggingDayIdx] : null;
+
+  return (
+    <div className="tf-card p-3.5 space-y-2.5 border-[var(--ac2)]/25">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="min-w-0">
+          <b className="text-xs font-bold block text-[var(--tx)]">
+            Organizador semanal
+          </b>
+          <span className="text-[11px] text-[var(--mut)] block leading-tight">
+            Desliza un día para moverlo o copia y pega una sesión en cualquier día.
+          </span>
+        </div>
+        {moveFeedback && (
+          <span className="text-[11px] font-semibold text-emerald-400 shrink-0">
+            {moveFeedback}
+          </span>
+        )}
+      </div>
+
+      {copiedDay && (
+        <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--ac2)]/35 bg-[var(--ac)]/12 px-2.5 py-1.5">
+          <div className="flex items-center gap-1.5 min-w-0 text-[11px] text-[var(--tx)]">
+            <Copy className="w-3.5 h-3.5 text-[var(--ac2)] shrink-0" />
+            <span className="truncate">
+              Copiado: <b>{copiedDay.day.n}</b>{' '}
+              <span className="text-[var(--mut)]">({copiedDay.fromMonthName})</span>
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={onClearCopiedDay}
+            aria-label="Limpiar día copiado"
+            title="Cancelar copia"
+            className="w-6 h-6 rounded-lg inline-flex items-center justify-center text-[var(--mut)] hover:text-[var(--tx)] hover:bg-[var(--surface-2)] transition-colors cursor-pointer shrink-0"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      <div
+        data-no-swipe="true"
+        className="grid grid-cols-7 gap-1 sm:gap-1.5 select-none"
+      >
+        {WEEK_DAYS_ORDERED.map((wd) => {
+          const matching = days
+            .map((d, idx) => ({ d, idx }))
+            .filter(({ d }) => d.wd === wd);
+          const isSource = draggedDay?.wd === wd;
+          const isTarget =
+            draggingDayIdx !== null && hoverWd === wd && !isSource;
+          return (
+            <div
+              key={wd}
+              ref={(el) => {
+                slotRefs.current[wd] = el;
+              }}
+              className={`min-h-[82px] sm:min-h-[88px] rounded-xl border p-1 sm:p-1.5 flex flex-col gap-1 transition-all ${
+                isTarget
+                  ? 'border-[var(--ac2)] bg-[var(--ac)]/22 ring-2 ring-[var(--ac2)]/50 scale-[1.03]'
+                  : matching.length > 0
+                  ? 'border-[var(--line)] bg-[var(--surface-2)]/70'
+                  : 'border-dashed border-[var(--line)]/65 bg-[var(--surface)]/40'
+              }`}
+            >
+              <span
+                className={`text-[10px] font-bold uppercase tracking-wide text-center leading-none pt-0.5 ${
+                  isTarget ? 'text-[var(--ac2)]' : 'text-[var(--mut)]'
+                }`}
+              >
+                {WD[wd]}
+              </span>
+
+              {matching.length === 0 ? (
+                copiedDay && draggingDayIdx === null ? (
+                  <button
+                    type="button"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onPasteDayToWeekday(wd);
+                    }}
+                    aria-label={`Pegar ${copiedDay.day.n} en ${WD[wd]}`}
+                    title={`Pegar ${copiedDay.day.n} en ${WD[wd]}`}
+                    className="flex-1 rounded-lg border border-dashed border-[var(--ac2)]/55 bg-[var(--ac)]/10 hover:bg-[var(--ac)]/22 text-[var(--ac2)] flex flex-col items-center justify-center gap-0.5 transition-colors cursor-pointer px-0.5"
+                  >
+                    <ClipboardPaste className="w-3.5 h-3.5" />
+                    <span className="text-[9px] font-bold leading-none">Pegar</span>
+                  </button>
+                ) : (
+                  <div className="flex-1 flex items-center justify-center">
+                    <span
+                      className={`text-[9.5px] font-medium text-center leading-tight ${
+                        isTarget ? 'text-[var(--tx)]' : 'text-[var(--mut)]/55'
+                      }`}
+                    >
+                      {isTarget ? 'Soltar' : 'Libre'}
+                    </span>
+                  </div>
+                )
+              ) : (
+                <div className="flex-1 flex flex-col gap-1 min-w-0">
+                  {matching.map(({ d, idx }) => {
+                    const activeDrag = draggingDayIdx === idx;
+                    const isCopiedHere =
+                      Boolean(copiedDay) &&
+                      copiedDay?.fromMonthId === currentMonthId &&
+                      copiedDay.day.wd === d.wd &&
+                      copiedDay.day.n === d.n &&
+                      copiedDay.day.t === d.t;
+                    return (
+                      <div key={idx} className="flex-1 flex flex-col gap-1 min-w-0">
+                        <div
+                          role="button"
+                          tabIndex={0}
+                          onPointerDown={(e) => handlePointerDown(e, idx)}
+                          onPointerMove={handlePointerMove}
+                          onPointerUp={(e) => handlePointerUp(e, idx)}
+                          onPointerCancel={handlePointerCancel}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              onJumpToDay(idx);
+                            }
+                          }}
+                          title={`Desliza ${d.n} para moverlo a otro día o toca para ir`}
+                          className={`touch-none flex-1 rounded-lg px-1 py-1.5 flex flex-col items-center justify-center text-center cursor-grab active:cursor-grabbing transition-all min-w-0 ${
+                            activeDrag
+                              ? 'bg-[var(--ac)] text-white shadow-lg scale-[1.06] ring-2 ring-white/40 z-20'
+                              : isCopiedHere
+                              ? 'bg-[var(--ac)]/28 border border-[var(--ac2)] text-[var(--tx)] ring-1 ring-[var(--ac2)]/40'
+                              : 'bg-[var(--ac)]/20 border border-[var(--ac2)]/40 text-[var(--tx)] hover:bg-[var(--ac)]/30'
+                          }`}
+                        >
+                          <span className="text-[10px] font-bold leading-tight truncate w-full">
+                            {d.n}
+                          </span>
+                          {d.t && (
+                            <span
+                              className={`text-[9px] leading-tight truncate w-full mt-0.5 hidden sm:block ${
+                                activeDrag ? 'text-white/90' : 'text-[var(--mut)]'
+                              }`}
+                            >
+                              {d.t}
+                            </span>
+                          )}
+                        </div>
+                        {draggingDayIdx === null && (
+                          <button
+                            type="button"
+                            onPointerDown={(e) => e.stopPropagation()}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onCopyDay(idx);
+                            }}
+                            aria-label={`Copiar ${d.n} (${WD[d.wd]})`}
+                            title={`Copiar sesión de ${d.n}`}
+                            className={`h-6 w-full rounded-md inline-flex items-center justify-center gap-0.5 text-[9px] font-semibold transition-colors cursor-pointer ${
+                              isCopiedHere
+                                ? 'bg-[var(--ac)] text-white'
+                                : 'bg-[var(--surface)]/85 border border-[var(--line)]/80 text-[var(--mut)] hover:text-[var(--tx)] hover:border-[var(--ac2)]/50'
+                            }`}
+                          >
+                            <Copy className="w-3 h-3 shrink-0" />
+                            <span className="hidden sm:inline leading-none">
+                              {isCopiedHere ? 'Copiado' : 'Copiar'}
+                            </span>
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                  {copiedDay && draggingDayIdx === null && (
+                    <button
+                      type="button"
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onPasteDayToWeekday(wd);
+                      }}
+                      aria-label={`Pegar ${copiedDay.day.n} en ${WD[wd]}`}
+                      title={`Pegar una copia de ${copiedDay.day.n} en ${WD[wd]}`}
+                      className="h-6 w-full rounded-md border border-dashed border-[var(--ac2)]/55 bg-[var(--ac)]/12 hover:bg-[var(--ac)]/25 text-[var(--ac2)] inline-flex items-center justify-center gap-0.5 text-[9px] font-semibold transition-colors cursor-pointer"
+                    >
+                      <ClipboardPaste className="w-3 h-3 shrink-0" />
+                      <span className="hidden sm:inline leading-none">Pegar</span>
+                    </button>
+                  )}
+                  {isTarget && (
+                    <span className="text-[8.5px] font-semibold text-[var(--ac2)] text-center leading-none">
+                      Cambiar
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+interface PlanDayItemProps {
+  dayKey: string;
+  d: DayPlan;
+  di: number;
+  blockKeys: string[];
+  M: MonthPlan;
+  S: AppState;
+  copiedBlock: CopiedBlockClip | null;
+  videoDrafts: Record<string, string>;
+  setVideoDrafts: React.Dispatch<React.SetStateAction<Record<string, string>>>;
+  onUpdateState: (updater: (prev: AppState) => AppState) => void;
+  updateMonth: (fn: (m: MonthPlan) => MonthPlan) => void;
+  onReorderBlocks: (di: number, nextKeys: string[]) => void;
+  onDeleteBlock: (di: number, bi: number) => void;
+  onCopyBlock: (di: number, bi: number) => void;
+  onPasteBlockIntoDay: (di: number) => void;
+  onImageUpload: (di: number, bi: number, xi: number, file: File) => void;
+  onStartCircuitIntervals: (target: CircuitIntervalTarget) => void;
+  onDeleteAnnex?: (annexId: string) => void;
+  onSyncDayToCalendar?: (month: MonthPlan, dayIndex: number) => void;
+  onCopyDay: (di: number) => void;
+  onDeleteDay: (di: number) => void;
+  onMoveDayToWeekday: (di: number, targetWd: number) => void;
+  cardRef?: (el: HTMLDivElement | null) => void;
+}
+
+function PlanDayItem({
+  dayKey,
+  d,
+  di,
+  blockKeys,
+  M,
+  S,
+  copiedBlock,
+  videoDrafts,
+  setVideoDrafts,
+  onUpdateState,
+  updateMonth,
+  onReorderBlocks,
+  onDeleteBlock,
+  onCopyBlock,
+  onPasteBlockIntoDay,
+  onImageUpload,
+  onStartCircuitIntervals,
+  onDeleteAnnex,
+  onSyncDayToCalendar,
+  onCopyDay,
+  onDeleteDay,
+  onMoveDayToWeekday,
+  cardRef,
+}: PlanDayItemProps) {
+  const dragControls = useDragControls();
+
+  return (
+    <Reorder.Item
+      value={dayKey}
+      dragListener={false}
+      dragControls={dragControls}
+      as="div"
+      layout="position"
+      whileDrag={{
+        scale: 1.01,
+        boxShadow: '0 20px 44px -14px rgba(0, 0, 0, 0.55)',
+        zIndex: 40,
+      }}
+      transition={{ type: 'spring', stiffness: 420, damping: 36 }}
+      className="tf-card p-4 space-y-3 relative"
+    >
+      <div ref={cardRef} className="space-y-3 scroll-mt-20">
+        <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
+          <button
+            type="button"
+            onPointerDown={(e) => {
+              haptic('light');
+              dragControls.start(e);
+            }}
+            aria-label="Deslizar día para cambiar de lugar"
+            title="Arrastra para mover este día completo"
+            className="touch-none p-1 -ml-1 text-[var(--mut)] hover:text-[var(--ac2)] cursor-grab active:cursor-grabbing shrink-0"
+          >
+            <GripVertical className="w-4 h-4" />
+          </button>
+          <input
+            type="text"
+            className="tf-input w-20 sm:w-24 px-2.5 sm:px-3 py-2 text-sm font-semibold shrink-0"
+            value={d.n}
+            onChange={(e) =>
+              updateMonth((m) => {
+                m.d[di].n = e.target.value;
+                return m;
+              })
+            }
+          />
+          <input
+            type="text"
+            className="tf-input flex-1 min-w-0 px-2.5 sm:px-3 py-2 text-sm"
+            placeholder="Enfoque del día"
+            value={d.t}
+            onChange={(e) =>
+              updateMonth((m) => {
+                m.d[di].t = e.target.value;
+                return m;
+              })
+            }
+          />
+          <select
+            className="tf-input px-2 py-2 text-sm shrink-0"
+            value={d.wd}
+            aria-label="Día de la semana"
+            onChange={(e) => {
+              const targetWd = +e.target.value;
+              if (targetWd !== d.wd) {
+                haptic('light');
+                onMoveDayToWeekday(di, targetWd);
+              }
+            }}
+          >
+            {WEEK_DAYS_ORDERED.map((w) => (
+              <option key={w} value={w}>
+                {WD[w]}
+              </option>
+            ))}
+          </select>
+          {onSyncDayToCalendar && (
+            <button
+              type="button"
+              onClick={() => {
+                haptic('light');
+                onSyncDayToCalendar(M, di);
+              }}
+              aria-label="Actualizar solo este día en el calendario"
+              title="Actualizar solo esta sesión en los días pendientes del calendario sin tocar el resto del mes"
+              className="min-h-[38px] px-2.5 rounded-xl border border-[var(--line)] bg-[var(--surface-2)] text-xs font-medium text-[var(--tx)] hover:border-[var(--ac2)]/50 inline-flex items-center gap-1 cursor-pointer shrink-0"
+            >
+              <RefreshCw className="w-3.5 h-3.5 text-[var(--ac2)]" />
+              <span className="hidden sm:inline">Sincronizar</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => onCopyDay(di)}
+            aria-label="Copiar día"
+            title="Copiar día para pegarlo en otro mes"
+            className="min-h-[38px] px-2.5 rounded-xl border border-[var(--line)] bg-[var(--surface-2)] text-xs font-medium text-[var(--tx)] hover:border-[var(--ac2)]/50 inline-flex items-center gap-1 cursor-pointer shrink-0"
+          >
+            <Copy className="w-3.5 h-3.5 text-[var(--ac2)]" />
+            <span className="hidden sm:inline">Copiar</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              haptic('light');
+              onDeleteDay(di);
+            }}
+            aria-label="Eliminar día"
+            className="p-2 text-[var(--danger)] cursor-pointer shrink-0"
+          >
+            <Trash2 className="w-4 h-4" />
+          </button>
+        </div>
+
+        <input
+          type="text"
+          className="tf-input w-full px-3 py-2 text-xs"
+          placeholder="Nota del día (movilidad, descansos…)"
+          value={d.note || ''}
+          onChange={(e) =>
+            updateMonth((m) => {
+              m.d[di].note = e.target.value;
+              return m;
+            })
+          }
+        />
+
+        {/* Reorderable Blocks */}
+        <Reorder.Group
+          axis="y"
+          values={blockKeys}
+          onReorder={(nextKeys) => onReorderBlocks(di, nextKeys)}
+          as="div"
+          className="space-y-2.5"
+        >
+          {d.b.map((b, bi) => {
+            const blockKey = blockKeys[bi] || `${dayKey}:${bi}`;
+            return (
+              <PlanBlockItem
+                key={blockKey}
+                blockKey={blockKey}
+                b={b}
+                bi={bi}
+                di={di}
+                blocksCount={d.b.length}
+                M={M}
+                S={S}
+                videoDrafts={videoDrafts}
+                setVideoDrafts={setVideoDrafts}
+                onUpdateState={onUpdateState}
+                updateMonth={updateMonth}
+                onDeleteBlock={onDeleteBlock}
+                onCopyBlock={onCopyBlock}
+                onImageUpload={onImageUpload}
+                onStartCircuitIntervals={onStartCircuitIntervals}
+                onDeleteAnnex={onDeleteAnnex}
+              />
+            );
+          })}
+        </Reorder.Group>
+
+        <div className="flex flex-wrap gap-2 pt-1">
+          <button
+            type="button"
+            onClick={() =>
+              updateMonth((m) => {
+                m.d[di].b.push(['Bloque', []] as Block);
+                return m;
+              })
+            }
+            className="min-h-[38px] px-3.5 rounded-xl border border-dashed border-[var(--line)] text-xs text-[var(--mut)] hover:text-[var(--tx)] cursor-pointer"
+          >
+            + Bloque
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              updateMonth((m) => {
+                m.d[di].b.push([
+                  'Circuito',
+                  [],
+                  { c: 1, r: 3, rest: '90s', iv: true, iw: 40, it: 10, ip: 10 },
+                ] as Block);
+                return m;
+              })
+            }
+            className="min-h-[38px] px-3.5 rounded-xl border border-dashed border-[var(--line)] text-xs text-[var(--mut)] hover:text-[var(--tx)] cursor-pointer"
+          >
+            + Circuito
+          </button>
+          {copiedBlock && (
+            <button
+              type="button"
+              onClick={() => onPasteBlockIntoDay(di)}
+              className="min-h-[38px] px-3.5 rounded-xl border border-[var(--ac2)]/40 bg-[var(--ac)]/15 text-xs font-semibold text-[var(--ac2)] hover:bg-[var(--ac)]/25 inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <ClipboardPaste className="w-3.5 h-3.5" />
+              <span>Pegar «{copiedBlock.block[0] || 'Bloque'}»</span>
+            </button>
+          )}
+        </div>
+      </div>
+    </Reorder.Item>
+  );
+}
+
 interface PlanBlockItemProps {
   blockKey: string;
   b: Block;
@@ -829,13 +1395,30 @@ export function PlanView({
   const [weightSyncCalendar, setWeightSyncCalendar] = useState(true);
   const [weightFilter, setWeightFilter] = useState('');
   const [previewAsAthlete, setPreviewAsAthlete] = useState(false);
+  const [moveFeedback, setMoveFeedback] = useState('');
 
   const blockKeysRef = useRef<Record<string, string[]>>({});
+  const dayKeysRef = useRef<Record<string, string[]>>({});
+  const dayCardRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const moveFeedbackTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (moveFeedbackTimerRef.current) window.clearTimeout(moveFeedbackTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     setConfirmDeleteMonth(false);
     setWeightDrafts({});
+    setMoveFeedback('');
   }, [S.pm, S.user]);
+
+  const showMoveFeedback = (msg: string) => {
+    setMoveFeedback(msg);
+    if (moveFeedbackTimerRef.current) window.clearTimeout(moveFeedbackTimerRef.current);
+    moveFeedbackTimerRef.current = window.setTimeout(() => setMoveFeedback(''), 2800);
+  };
 
   const pl = S.plans[S.user] || [];
   const M: MonthPlan | undefined = pl[S.pm] || pl[0];
@@ -852,8 +1435,25 @@ export function PlanView({
     });
   };
 
-  const getDayKey = (user: string, monthId: string, di: number) =>
-    `${user}:${monthId}:${di}`;
+  const getMonthKey = (user: string, monthId: string) => `${user}:${monthId}`;
+
+  const getDayKeys = (user: string, monthId: string, count: number): string[] => {
+    const mk = getMonthKey(user, monthId);
+    const prev = dayKeysRef.current[mk] || [];
+    if (prev.length === count) return prev;
+    const next = prev.slice(0, count);
+    while (next.length < count) {
+      next.push(`day_${uid()}_${next.length}`);
+    }
+    dayKeysRef.current[mk] = next;
+    return next;
+  };
+
+  const getDayKey = (user: string, monthId: string, di: number) => {
+    const keys = dayKeysRef.current[getMonthKey(user, monthId)];
+    const stable = keys?.[di] ?? `day_${di}`;
+    return `${user}:${monthId}:${stable}`;
+  };
 
   const getBlockKeys = (dayKey: string, count: number): string[] => {
     const prev = blockKeysRef.current[dayKey] || [];
@@ -871,6 +1471,7 @@ export function PlanView({
     Object.keys(blockKeysRef.current).forEach((k) => {
       if (k.startsWith(prefix)) delete blockKeysRef.current[k];
     });
+    delete dayKeysRef.current[getMonthKey(user, monthId)];
   };
 
   const renderAnnexesReadonly = (monthId: string, exName: string) => {
@@ -1190,16 +1791,83 @@ export function PlanView({
     });
   };
 
+  const handleReorderDays = (nextDayKeys: string[]) => {
+    if (!M) return;
+    const mk = getMonthKey(S.user, M.id);
+    const prevKeys = getDayKeys(S.user, M.id, M.d.length);
+    const indexByKey = new Map(prevKeys.map((k, idx) => [k, idx]));
+    dayKeysRef.current[mk] = nextDayKeys;
+    updateMonth((m) => {
+      const reordered = nextDayKeys
+        .map((k) => {
+          const oldIdx = indexByKey.get(k);
+          return oldIdx !== undefined ? m.d[oldIdx] : undefined;
+        })
+        .filter((dayItem): dayItem is DayPlan => Boolean(dayItem));
+      if (reordered.length === m.d.length) {
+        m.d = reordered;
+      }
+      return m;
+    });
+  };
+
+  const handleMoveDayToWeekday = (fromIdx: number, targetWd: number) => {
+    if (!M) return;
+    const sourceDay = M.d[fromIdx];
+    if (!sourceDay || sourceDay.wd === targetWd) return;
+    const sourceWd = sourceDay.wd;
+    const swapIdx = M.d.findIndex((x, idx) => idx !== fromIdx && x.wd === targetWd);
+    const mk = getMonthKey(S.user, M.id);
+    const prevKeys = getDayKeys(S.user, M.id, M.d.length);
+
+    // Prepare updated days paired with their stable keys so blocks/exercises follow their routine cleanly
+    const pairs = M.d.map((dayItem, idx) => {
+      let nextWd = dayItem.wd;
+      if (idx === fromIdx) nextWd = targetWd;
+      else if (swapIdx >= 0 && idx === swapIdx) nextWd = sourceWd;
+      return {
+        key: prevKeys[idx] || `day_${uid()}_${idx}`,
+        wd: nextWd,
+        origIdx: idx,
+      };
+    });
+
+    pairs.sort((a, b) => {
+      const wa = WEEK_ORDER_INDEX[a.wd] ?? 99;
+      const wb = WEEK_ORDER_INDEX[b.wd] ?? 99;
+      return wa - wb || a.origIdx - b.origIdx;
+    });
+
+    dayKeysRef.current[mk] = pairs.map((p) => p.key);
+    updateMonth((m) => {
+      const nextDays = pairs
+        .map((p) => {
+          const d = m.d[p.origIdx];
+          if (!d) return undefined;
+          return { ...d, wd: p.wd };
+        })
+        .filter((item): item is DayPlan => Boolean(item));
+      if (nextDays.length === m.d.length) {
+        m.d = nextDays;
+      }
+      return m;
+    });
+
+    if (swapIdx >= 0) {
+      showMoveFeedback(`Intercambiado: ${WD[sourceWd]} ↔ ${WD[targetWd]}`);
+    } else {
+      showMoveFeedback(`${sourceDay.n} movido a ${WD[targetWd]}`);
+    }
+  };
+
   const handleDeleteDay = (di: number) => {
     if (!M) return;
-    const prefix = `${S.user}:${M.id}:`;
-    const totalDays = M.d.length;
-    for (let i = di; i < totalDays - 1; i++) {
-      const nextArr = blockKeysRef.current[prefix + (i + 1)];
-      if (nextArr) blockKeysRef.current[prefix + i] = nextArr;
-      else delete blockKeysRef.current[prefix + i];
-    }
-    delete blockKeysRef.current[prefix + (totalDays - 1)];
+    const mk = getMonthKey(S.user, M.id);
+    const dayKey = getDayKey(S.user, M.id, di);
+    delete blockKeysRef.current[dayKey];
+    const curKeys = [...getDayKeys(S.user, M.id, M.d.length)];
+    curKeys.splice(di, 1);
+    dayKeysRef.current[mk] = curKeys;
     updateMonth((m) => {
       m.d.splice(di, 1);
       return m;
@@ -1217,6 +1885,7 @@ export function PlanView({
       day: structuredClone(d),
       annexes: collectAnnexesForDay(S.annex, M.id, d),
     });
+    showMoveFeedback(`Copiado: ${d.n} (${WD[d.wd]})`);
   };
 
   const handlePasteDay = () => {
@@ -1246,6 +1915,71 @@ export function PlanView({
         msg: `✓ Día "${clonedDay.n}" pegado en ${target.n}`,
       };
     });
+  };
+
+  const handlePasteDayToWeekday = (targetWd: number) => {
+    if (!M || !copiedDay) return;
+    haptic('success');
+    const clonedDay: DayPlan = { ...structuredClone(copiedDay.day), wd: targetWd };
+    const mk = getMonthKey(S.user, M.id);
+    const prevKeys = getDayKeys(S.user, M.id, M.d.length);
+    const allBlank = M.d.length > 0 && M.d.every(isDayBlankPlaceholder);
+    const newDayKey = `day_${uid()}`;
+
+    if (allBlank) {
+      clearMonthBlockKeys(S.user, M.id);
+      dayKeysRef.current[mk] = [newDayKey];
+    } else {
+      const pairs = [
+        ...M.d.map((dayItem, idx) => ({
+          key: prevKeys[idx] || `day_${uid()}_${idx}`,
+          wd: dayItem.wd,
+          origIdx: idx,
+        })),
+        {
+          key: newDayKey,
+          wd: targetWd,
+          origIdx: M.d.length,
+        },
+      ];
+      pairs.sort((a, b) => {
+        const wa = WEEK_ORDER_INDEX[a.wd] ?? 99;
+        const wb = WEEK_ORDER_INDEX[b.wd] ?? 99;
+        return wa - wb || a.origIdx - b.origIdx;
+      });
+      dayKeysRef.current[mk] = pairs.map((p) => p.key);
+    }
+
+    onUpdateState((prev) => {
+      const list = [...(prev.plans[prev.user] || [])];
+      const idx = list[prev.pm] ? prev.pm : 0;
+      const target = list[idx];
+      if (!target) return prev;
+      const copyM = structuredClone(target);
+      if (copyM.d.length > 0 && copyM.d.every(isDayBlankPlaceholder)) {
+        copyM.d = [clonedDay];
+      } else {
+        const withIdx = [...copyM.d, clonedDay].map((dayItem, origIdx) => ({
+          dayItem,
+          origIdx,
+        }));
+        withIdx.sort((a, b) => {
+          const wa = WEEK_ORDER_INDEX[a.dayItem.wd] ?? 99;
+          const wb = WEEK_ORDER_INDEX[b.dayItem.wd] ?? 99;
+          return wa - wb || a.origIdx - b.origIdx;
+        });
+        copyM.d = withIdx.map((entry) => entry.dayItem);
+      }
+      list[idx] = copyM;
+      return {
+        ...prev,
+        plans: { ...prev.plans, [prev.user]: list },
+        annex: mergeClonedAnnexes(prev.annex, copiedDay.annexes, target.id),
+        msg: `✓ "${clonedDay.n}" pegado en ${WD[targetWd]} (${target.n})`,
+      };
+    });
+
+    showMoveFeedback(`${clonedDay.n} pegado en ${WD[targetWd]}`);
   };
 
   const handleCopyBlock = (di: number, bi: number) => {
@@ -2107,180 +2841,76 @@ export function PlanView({
             </div>
           )}
 
-          {/* Day Cards */}
-          {M.d.map((d, di) => {
-            const dayKey = getDayKey(S.user, M.id, di);
-            const blockKeys = getBlockKeys(dayKey, d.b.length);
+          {/* Weekly Weekday Drag-and-Drop Strip */}
+          {(M.d.length > 0 || copiedDay) && (
+            <WeeklyDayMover
+              currentMonthId={M.id}
+              days={M.d}
+              copiedDay={copiedDay}
+              moveFeedback={moveFeedback}
+              onMoveDayToWeekday={handleMoveDayToWeekday}
+              onCopyDay={handleCopyDay}
+              onPasteDayToWeekday={handlePasteDayToWeekday}
+              onClearCopiedDay={() => setCopiedDay(null)}
+              onJumpToDay={(idx) => {
+                const key = getDayKey(S.user, M.id, idx);
+                dayCardRefs.current[key]?.scrollIntoView({
+                  behavior: 'smooth',
+                  block: 'start',
+                });
+              }}
+            />
+          )}
+
+          {/* Reorderable Day Cards */}
+          {(() => {
+            const dayStableKeys = getDayKeys(S.user, M.id, M.d.length);
             return (
-              <div key={di} className="tf-card p-4 space-y-3">
-                <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
-                  <input
-                    type="text"
-                    className="tf-input w-20 sm:w-24 px-2.5 sm:px-3 py-2 text-sm font-semibold shrink-0"
-                    value={d.n}
-                    onChange={(e) =>
-                      updateMonth((m) => {
-                        m.d[di].n = e.target.value;
-                        return m;
-                      })
-                    }
-                  />
-                  <input
-                    type="text"
-                    className="tf-input flex-1 min-w-0 px-2.5 sm:px-3 py-2 text-sm"
-                    placeholder="Enfoque del día"
-                    value={d.t}
-                    onChange={(e) =>
-                      updateMonth((m) => {
-                        m.d[di].t = e.target.value;
-                        return m;
-                      })
-                    }
-                  />
-                  <select
-                    className="tf-input px-2 py-2 text-sm shrink-0"
-                    value={d.wd}
-                    onChange={(e) =>
-                      updateMonth((m) => {
-                        m.d[di].wd = +e.target.value;
-                        return m;
-                      })
-                    }
-                  >
-                    {[1, 2, 3, 4, 5, 6, 0].map((w) => (
-                      <option key={w} value={w}>
-                        {WD[w]}
-                      </option>
-                    ))}
-                  </select>
-                  {onSyncDayToCalendar && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        haptic('light');
-                        onSyncDayToCalendar(M, di);
+              <Reorder.Group
+                axis="y"
+                values={dayStableKeys}
+                onReorder={handleReorderDays}
+                as="div"
+                className="space-y-4"
+              >
+                {M.d.map((d, di) => {
+                  const stableKey = dayStableKeys[di] || `day_${di}`;
+                  const dayKey = `${S.user}:${M.id}:${stableKey}`;
+                  const blockKeys = getBlockKeys(dayKey, d.b.length);
+                  return (
+                    <PlanDayItem
+                      key={stableKey}
+                      dayKey={stableKey}
+                      d={d}
+                      di={di}
+                      blockKeys={blockKeys}
+                      M={M}
+                      S={S}
+                      copiedBlock={copiedBlock}
+                      videoDrafts={videoDrafts}
+                      setVideoDrafts={setVideoDrafts}
+                      onUpdateState={onUpdateState}
+                      updateMonth={updateMonth}
+                      onReorderBlocks={handleReorderBlocks}
+                      onDeleteBlock={handleDeleteBlock}
+                      onCopyBlock={handleCopyBlock}
+                      onPasteBlockIntoDay={handlePasteBlockIntoDay}
+                      onImageUpload={handleImageUpload}
+                      onStartCircuitIntervals={onStartCircuitIntervals}
+                      onDeleteAnnex={onDeleteAnnex}
+                      onSyncDayToCalendar={onSyncDayToCalendar}
+                      onCopyDay={handleCopyDay}
+                      onDeleteDay={handleDeleteDay}
+                      onMoveDayToWeekday={handleMoveDayToWeekday}
+                      cardRef={(el) => {
+                        dayCardRefs.current[dayKey] = el;
                       }}
-                      aria-label="Actualizar solo este día en el calendario"
-                      title="Actualizar solo esta sesión en los días pendientes del calendario sin tocar el resto del mes"
-                      className="min-h-[38px] px-2.5 rounded-xl border border-[var(--line)] bg-[var(--surface-2)] text-xs font-medium text-[var(--tx)] hover:border-[var(--ac2)]/50 inline-flex items-center gap-1 cursor-pointer shrink-0"
-                    >
-                      <RefreshCw className="w-3.5 h-3.5 text-[var(--ac2)]" />
-                      <span className="hidden sm:inline">Sincronizar</span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => handleCopyDay(di)}
-                    aria-label="Copiar día"
-                    title="Copiar día para pegarlo en otro mes"
-                    className="min-h-[38px] px-2.5 rounded-xl border border-[var(--line)] bg-[var(--surface-2)] text-xs font-medium text-[var(--tx)] hover:border-[var(--ac2)]/50 inline-flex items-center gap-1 cursor-pointer shrink-0"
-                  >
-                    <Copy className="w-3.5 h-3.5 text-[var(--ac2)]" />
-                    <span className="hidden sm:inline">Copiar</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      haptic('light');
-                      handleDeleteDay(di);
-                    }}
-                    aria-label="Eliminar día"
-                    className="p-2 text-[var(--danger)] cursor-pointer shrink-0"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
-                </div>
-
-                <input
-                  type="text"
-                  className="tf-input w-full px-3 py-2 text-xs"
-                  placeholder="Nota del día (movilidad, descansos…)"
-                  value={d.note || ''}
-                  onChange={(e) =>
-                    updateMonth((m) => {
-                      m.d[di].note = e.target.value;
-                      return m;
-                    })
-                  }
-                />
-
-                {/* Reorderable Blocks */}
-                <Reorder.Group
-                  axis="y"
-                  values={blockKeys}
-                  onReorder={(nextKeys) => handleReorderBlocks(di, nextKeys)}
-                  as="div"
-                  className="space-y-2.5"
-                >
-                  {d.b.map((b, bi) => {
-                    const blockKey = blockKeys[bi] || `${dayKey}:${bi}`;
-                    return (
-                      <PlanBlockItem
-                        key={blockKey}
-                        blockKey={blockKey}
-                        b={b}
-                        bi={bi}
-                        di={di}
-                        blocksCount={d.b.length}
-                        M={M}
-                        S={S}
-                        videoDrafts={videoDrafts}
-                        setVideoDrafts={setVideoDrafts}
-                        onUpdateState={onUpdateState}
-                        updateMonth={updateMonth}
-                        onDeleteBlock={handleDeleteBlock}
-                        onCopyBlock={handleCopyBlock}
-                        onImageUpload={handleImageUpload}
-                        onStartCircuitIntervals={onStartCircuitIntervals}
-                        onDeleteAnnex={onDeleteAnnex}
-                      />
-                    );
-                  })}
-                </Reorder.Group>
-
-                <div className="flex flex-wrap gap-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      updateMonth((m) => {
-                        m.d[di].b.push(['Bloque', []] as Block);
-                        return m;
-                      })
-                    }
-                    className="min-h-[38px] px-3.5 rounded-xl border border-dashed border-[var(--line)] text-xs text-[var(--mut)] hover:text-[var(--tx)] cursor-pointer"
-                  >
-                    + Bloque
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      updateMonth((m) => {
-                        m.d[di].b.push([
-                          'Circuito',
-                          [],
-                          { c: 1, r: 3, rest: '90s', iv: true, iw: 40, it: 10, ip: 10 },
-                        ] as Block);
-                        return m;
-                      })
-                    }
-                    className="min-h-[38px] px-3.5 rounded-xl border border-dashed border-[var(--line)] text-xs text-[var(--mut)] hover:text-[var(--tx)] cursor-pointer"
-                  >
-                    + Circuito
-                  </button>
-                  {copiedBlock && (
-                    <button
-                      type="button"
-                      onClick={() => handlePasteBlockIntoDay(di)}
-                      className="min-h-[38px] px-3.5 rounded-xl border border-[var(--ac2)]/40 bg-[var(--ac)]/15 text-xs font-semibold text-[var(--ac2)] hover:bg-[var(--ac)]/25 inline-flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <ClipboardPaste className="w-3.5 h-3.5" />
-                      <span>Pegar «{copiedBlock.block[0] || 'Bloque'}»</span>
-                    </button>
-                  )}
-                </div>
-              </div>
+                    />
+                  );
+                })}
+              </Reorder.Group>
             );
-          })}
+          })()}
 
           <div className="flex flex-col sm:flex-row gap-2">
             <button

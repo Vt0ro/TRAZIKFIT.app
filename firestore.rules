@@ -212,6 +212,19 @@ service cloud.firestore {
         && (!('readByAthlete' in d) || d.readByAthlete is bool);
     }
 
+    function isValidPushSub(d, subId) {
+      return d.keys().hasAll(['id', 'endpoint', 'p256dh', 'auth', 'updatedAt'])
+        && d.keys().hasOnly(['id', 'endpoint', 'p256dh', 'auth', 'updatedAt', 'userAgent', 'role', 'coachUids'])
+        && d.id is string && d.id == subId && d.id.size() <= 128
+        && d.endpoint is string && d.endpoint.size() >= 10 && d.endpoint.size() <= 2000 && d.endpoint.matches('^https://.*')
+        && d.p256dh is string && d.p256dh.size() >= 16 && d.p256dh.size() <= 300
+        && d.auth is string && d.auth.size() >= 8 && d.auth.size() <= 200
+        && d.updatedAt is number
+        && (!('userAgent' in d) || (d.userAgent is string && d.userAgent.size() <= 200))
+        && (!('role' in d) || d.role in ['coach', 'atleta'])
+        && (!('coachUids' in d) || (d.coachUids is list && d.coachUids.size() <= 10));
+    }
+
     // ---------- Users & Sessions ----------
     match /users/{uid} {
       allow get: if isSignedIn() && isValidId(uid) && (
@@ -292,6 +305,28 @@ service cloud.firestore {
             request.auth.uid == uid
             || (isTrainer() && linked(uid))
           );
+      }
+
+      match /pushSubs/{subId} {
+        allow get: if isSignedIn() && isValidId(uid) && isValidId(subId) && (
+          request.auth.uid == uid
+          || (isTrainer() && linked(uid))
+          || (isTrainerUid(uid)
+              && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+              && uid in get(/databases/$(database)/documents/users/$(request.auth.uid)).data.coaches)
+        );
+        allow list: if isSignedIn() && isValidId(uid) && (
+          request.auth.uid == uid
+          || (isTrainer() && linked(uid))
+          || (isTrainerUid(uid)
+              && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+              && uid in get(/databases/$(database)/documents/users/$(request.auth.uid)).data.coaches)
+        );
+        allow create, update: if isVerified() && isValidId(uid) && isValidId(subId)
+          && request.auth.uid == uid
+          && isValidPushSub(incoming(), subId);
+        allow delete: if isVerified() && isValidId(uid) && isValidId(subId)
+          && request.auth.uid == uid;
       }
     }
 

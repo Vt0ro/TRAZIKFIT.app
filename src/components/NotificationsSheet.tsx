@@ -15,6 +15,7 @@ import { BottomSheet } from './BottomSheet';
 import { BrandMark } from './BrandMark';
 import { haptic } from '../lib/audioHaptics';
 import { formatNotifTime } from '../lib/notifications';
+import type { WebPushStatus } from '../lib/webPush';
 import type {
   AppNotification,
   NotifPermissionState,
@@ -28,9 +29,14 @@ interface NotificationsSheetProps {
   notifications: AppNotification[];
   notifEnabled: boolean;
   permission: NotifPermissionState;
+  pushStatus?: WebPushStatus;
+  pushErrorMsg?: string;
+  pushTesting?: boolean;
+  isIOSNeedsInstall?: boolean;
   onClose: () => void;
   onToggleNotifEnabled: () => void;
   onRequestPermission: () => void;
+  onTestPush?: () => void;
   onMarkAllRead: () => void;
   onClearAll: () => void;
   onClickNotification: (item: AppNotification) => void;
@@ -43,9 +49,14 @@ export function NotificationsSheet({
   notifications,
   notifEnabled,
   permission,
+  pushStatus = 'idle',
+  pushErrorMsg,
+  pushTesting = false,
+  isIOSNeedsInstall = false,
   onClose,
   onToggleNotifEnabled,
   onRequestPermission,
+  onTestPush,
   onMarkAllRead,
   onClearAll,
   onClickNotification,
@@ -160,15 +171,69 @@ export function NotificationsSheet({
           )}
 
           {permission === 'granted' && notifEnabled && (
-            <div className="space-y-1">
-              <p className="text-[11px] text-emerald-400 flex items-center gap-1.5">
-                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                Notificaciones del dispositivo habilitadas con el logo de TrazikFit.
-              </p>
-              <p className="text-[10.5px] text-[var(--mut)] leading-snug pl-5">
-                Al tocar una notificación (incluso con la pantalla bloqueada) entrarás directo al chat, sesión o plan. Instálala en tu pantalla de inicio para acceso instantáneo.
-              </p>
+            <div className="space-y-2">
+              {pushStatus === 'active' ? (
+                <div className="space-y-1.5">
+                  <p className="text-[11px] text-emerald-400 flex items-center gap-1.5">
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                    Alertas externas activas incluso con la app cerrada.
+                  </p>
+                  <p className="text-[10.5px] text-[var(--mut)] leading-snug pl-5">
+                    Al tocar una notificación (incluso con la pantalla bloqueada) entrarás directo al chat, sesión o plan con el logo de TrazikFit.
+                  </p>
+                  {onTestPush && (
+                    <div className="pl-5 pt-0.5">
+                      <button
+                        type="button"
+                        disabled={pushTesting}
+                        onClick={() => {
+                          haptic('light');
+                          onTestPush();
+                        }}
+                        className="text-[11px] font-semibold text-[var(--ac2)] hover:underline cursor-pointer disabled:opacity-60"
+                      >
+                        {pushTesting ? 'Enviando prueba...' : 'Enviar notificación push de prueba'}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ) : pushStatus === 'rules_needed' || pushStatus === 'error' ? (
+                <div className="space-y-1.5">
+                  <p className="text-[11px] text-amber-300 leading-snug">
+                    {pushErrorMsg ||
+                      'No se pudo activar la recepción en segundo plano en este dispositivo.'}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      haptic('light');
+                      onRequestPermission();
+                    }}
+                    className="text-[11px] font-semibold text-[var(--ac2)] hover:underline cursor-pointer"
+                  >
+                    Reintentar activación en segundo plano
+                  </button>
+                </div>
+              ) : (
+                <div className="space-y-1">
+                  <p className="text-[11px] text-emerald-400 flex items-center gap-1.5">
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                    Notificaciones del dispositivo habilitadas con el logo de TrazikFit.
+                  </p>
+                  <p className="text-[10.5px] text-[var(--mut)] leading-snug pl-5">
+                    {pushStatus === 'unsupported'
+                      ? 'Este navegador solo soporta alertas mientras la app está abierta.'
+                      : 'Activando recepción en segundo plano para cuando la app esté cerrada...'}
+                  </p>
+                </div>
+              )}
             </div>
+          )}
+
+          {isIOSNeedsInstall && notifEnabled && (
+            <p className="text-[10.5px] text-[var(--mut)] leading-snug border-t border-[var(--line)]/60 pt-2">
+              En iPhone/iPad: pulsa Compartir → «Añadir a pantalla de inicio» y ábrela desde ahí para recibir notificaciones con la app cerrada.
+            </p>
           )}
 
           {permission === 'denied' && notifEnabled && (

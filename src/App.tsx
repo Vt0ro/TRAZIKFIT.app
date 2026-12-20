@@ -93,6 +93,14 @@ import {
   type NotificationDeepLinkData,
   type NotificationWatermark,
 } from './lib/notifications';
+import {
+  ensurePushSubscription,
+  isIOSNonStandalone,
+  removeCurrentPushSubscription,
+  sendTestWebPush,
+  triggerChatPushNotification,
+  type WebPushStatus,
+} from './lib/webPush';
 import { usePlatform } from './hooks/usePlatform';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { BrandMark } from './components/BrandMark';
@@ -606,6 +614,9 @@ function MainApp() {
     getNotificationPermission()
   );
   const [notifBanner, setNotifBanner] = useState<AppNotification | null>(null);
+  const [pushStatus, setPushStatus] = useState<WebPushStatus>('idle');
+  const [pushErrorMsg, setPushErrorMsg] = useState('');
+  const [pushTesting, setPushTesting] = useState(false);
   const [chatMessagesByUid, setChatMessagesByUid] = useState<Record<string, ChatMessage[]>>({});
   const [chatPendingByUid, setChatPendingByUid] = useState<Record<string, ChatMessage[]>>({});
   const [chatListenError, setChatListenError] = useState('');
@@ -773,20 +784,60 @@ function MainApp() {
     []
   );
 
+  const syncWebPushRegistration = useCallback(async () => {
+    const user = meRef.current;
+    if (!user || !user.emailVerified) return;
+    if (stateRef.current.notifEnabled === false) return;
+    const isCoachNow =
+      stateRef.current.role === 'coach' ||
+      roleRef.current.role === 'trainer' ||
+      roleRef.current.admin;
+    const coachUids = isCoachNow ? [] : myDocRef.current.coaches || [];
+    const res = await ensurePushSubscription({
+      user,
+      role: isCoachNow ? 'coach' : 'atleta',
+      coachUids,
+    });
+    setPushStatus(res.status);
+    setPushErrorMsg(res.errorMsg || '');
+  }, []);
+
   const handleRequestNotifPermission = useCallback(async () => {
     const res = await requestNotificationPermission();
     setNotifPermission(res);
     if (res === 'granted') {
       playActionCue('save');
       showToast('Notificaciones activadas');
+      await syncWebPushRegistration();
       void dispatchSystemNotification(
         'TrazikFit',
-        'Avisos de planificación, sesiones y recordatorios activados.'
+        'Avisos de chat, planificación y sesiones activados.'
       );
     } else if (res === 'denied') {
+      setPushStatus('denied');
       showToast('Permiso bloqueado en el navegador; verás avisos dentro de la app.');
     }
-  }, [showToast]);
+  }, [showToast, syncWebPushRegistration]);
+
+  const handleTestWebPush = useCallback(async () => {
+    const user = meRef.current;
+    if (!user || pushTesting) return;
+    setPushTesting(true);
+    try {
+      const res = await sendTestWebPush(user);
+      if (res.rulesNeeded) {
+        setPushStatus('rules_needed');
+        setPushErrorMsg(res.errorMsg || '');
+        showToast('Falta actualizar firestore.rules en Firebase Console');
+      } else if (res.sent > 0) {
+        showToast('¡Prueba push enviada!');
+      } else {
+        showToast(res.errorMsg || 'No se encontraron dispositivos registrados');
+      }
+    } finally {
+      setPushTesting(false);
+    }
+  }, [pushTesting, showToast]);
 
   const handleMarkAllNotifsRead = useCallback(() => {
     const u = meRef.current;
@@ -877,6 +928,8 @@ function MainApp() {
         } else {
           pendingNotifTargetRef.current = msg.payload;
         }
+      } else if (msg?.type === 'TF_PUSH_SUB_CHANGE') {
+        void syncWebPushRegistration();
       }
     };
 
@@ -901,7 +954,7 @@ function MainApp() {
       }
       window.removeEventListener('tf-notif-click', handleFallbackClick);
     };
-  }, [applyNotifDeepLink]);
+  }, [applyNotifDeepLink, syncWebPushRegistration]);
 
   const postChatMessage = useCallback(
     async (
@@ -985,6 +1038,42 @@ function MainApp() {
           });
           setChatSendError('');
         }
+        // Trigger real server-side Web Push so recipient gets an external alert even if app is closed
+        const recipientRole: 'coach' | 'athlete' = isCoachSender ? 'athlete' : 'coach';
+        const pushTitle =
+          params.kind === 'event'
+            ? params.eventType === 'session_done'
+              ? `${fallbackName} finalizó su sesión`
+              : params.eventType === 'weight_edit'
+              ? 'Pesos actualizados'
+              : params.eventType === 'day_sync'
+              ? 'Día actualizado'
+              : 'Actualización en tu plan'
+            : isCoachSender
+            ? `Mensaje de ${fallbackName}`
+            : `Mensaje de ${fallbackName}`;
+        const athNameForPush = isCoachSender
+          ? undefined
+          : athleteNameRef.current || stateRef.current.user || undefined;
+        void triggerChatPushNotification({
+          senderUser: user,
+          recipientRole,
+          athleteUid: targetUid,
+          title: pushTitle,
+          body: cleanText,
+          tag: params.kind === 'text' ? `tf-chat-${targetUid}` : `tf-ev-${params.eventType || 'plan'}`,
+          meta: {
+            kind:
+              params.kind === 'event'
+                ? params.eventType === 'session_done'
+                  ? 'session_done'
+                  : 'plan_change'
+                : 'chat_message',
+            sessionId: params.sessionId,
+            date: safeSessionDate,
+            athleteName: athNameForPush,
+          },
+        });
       } catch (err) {
         const friendly = friendlyChatError(err);
         if (isUserText) {
@@ -3186,6 +3275,9 @@ function MainApp() {
   const handleSignOut = async () => {
     const prevUid = meRef.current?.uid || null;
     try {
+      await removeCurrentPushSubscription(prevUid);
+      setPushStatus('idle');
+      setPushErrorMsg('');
       clearAccountState(true, prevUid);
       setReady(false);
       setInvLoaded(false);
@@ -5203,6 +5295,23 @@ function MainApp() {
     setNotificationsSheetOpen(true);
   }, []);
 
+  // Automatically keep this device subscribed to closed-app Web Push when notifications are allowed
+  useEffect(() => {
+    if (!me || !me.emailVerified || !hasAppAccess || !ready) return;
+    if (S.notifEnabled === false) return;
+    if (notifPermission !== 'granted') return;
+    void syncWebPushRegistration();
+  }, [
+    me,
+    hasAppAccess,
+    ready,
+    S.notifEnabled,
+    notifPermission,
+    isCoach,
+    myDoc.coaches,
+    syncWebPushRegistration,
+  ]);
+
   // Automatic linked reminder notification for athlete's today/tomorrow next session
   useEffect(() => {
     if (!me || !hasAppAccess || isCoach || !ready || S.notifEnabled === false) return;
@@ -5554,15 +5663,32 @@ function MainApp() {
         notifications={notifications}
         notifEnabled={S.notifEnabled !== false}
         permission={notifPermission}
+        pushStatus={pushStatus}
+        pushErrorMsg={pushErrorMsg}
+        pushTesting={pushTesting}
+        isIOSNeedsInstall={isIOSNonStandalone()}
         onClose={() => setNotificationsSheetOpen(false)}
-        onToggleNotifEnabled={() =>
+        onToggleNotifEnabled={() => {
+          const turningOff = S.notifEnabled !== false;
           updateState((prev) => ({
             ...prev,
             notifEnabled: prev.notifEnabled === false,
-          }))
-        }
+          }));
+          if (turningOff) {
+            void removeCurrentPushSubscription(me?.uid || null);
+            setPushStatus('idle');
+            setPushErrorMsg('');
+          } else if (notifPermission === 'granted') {
+            window.setTimeout(() => {
+              void syncWebPushRegistration();
+            }, 150);
+          }
+        }}
         onRequestPermission={() => {
           void handleRequestNotifPermission();
+        }}
+        onTestPush={() => {
+          void handleTestWebPush();
         }}
         onMarkAllRead={handleMarkAllNotifsRead}
         onClearAll={handleClearAllNotifs}
